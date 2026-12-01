@@ -18,6 +18,7 @@ import {
   agentModeStorage,
   agentControlStorage,
 } from '@extension/storage';
+import { AGENT_MCP_COMMAND } from './agentMcpCommand';
 
 const TAG = ' | Settings | ';
 
@@ -74,22 +75,9 @@ const Settings = () => {
   };
 
   const copyMcpConfig = async () => {
-    const apiKey = await keepKeyApiKeyStorage.getApiKey();
-    if (!apiKey) {
-      toast({
-        title: 'Not paired yet',
-        description: 'Pair the extension with the KeepKey vault first, then copy the agent config.',
-        status: 'warning',
-        duration: 5000,
-        isClosable: true,
-      });
-      return;
-    }
-    const cmd = `claude mcp add --transport http keepkey http://localhost:1646/mcp --header "Authorization: Bearer ${apiKey}"`;
-    // The getApiKey() await above can outlive transient user activation, and the
-    // side panel loses document focus easily — either makes writeText reject.
+    // The side panel loses document focus easily, which makes writeText reject.
     try {
-      await navigator.clipboard.writeText(cmd);
+      await navigator.clipboard.writeText(AGENT_MCP_COMMAND);
     } catch {
       toast({
         title: 'Copy failed',
@@ -102,7 +90,8 @@ const Settings = () => {
     }
     toast({
       title: 'Agent config copied',
-      description: 'Contains your local pairing key — treat it like a secret. Paste it into your agent terminal.',
+      description:
+        'Paste it into your terminal. Then run /mcp in Claude Code and approve the sign-in in KeepKey Desktop.',
       status: 'success',
       duration: 5000,
       isClosable: true,
@@ -334,8 +323,9 @@ const Settings = () => {
           Copy agent config
         </Button>
         <Text fontSize="xs" color="kk.dim" mt={1} mb={2}>
-          Copies a <Code fontSize="xs">claude mcp add</Code> command with your local pairing key. It contains a secret —
-          paste it only into your own agent, never share it. The agent connects once you enable MCP above.
+          Copies a <Code fontSize="xs">claude mcp add</Code> command (no key in it). Then run{' '}
+          <Code fontSize="xs">/mcp</Code> in Claude Code and approve the sign-in in KeepKey Desktop. The agent connects
+          once you enable MCP above.
         </Text>
 
         <Text fontSize="md" fontWeight="bold">
