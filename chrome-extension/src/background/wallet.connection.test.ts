@@ -234,7 +234,7 @@ describe('SDK re-pair on a 403 from a sign route', () => {
     pairBodies = [];
     stores.getClientId.mockResolvedValue(clientId);
     // The real SDK client, so its own 403 handling runs.
-    const { KeepKeySdk } = await vi.importActual<{ KeepKeySdk: typeof KeepKeySdk }>('keepkey-vault-sdk');
+    const { KeepKeySdk } = await vi.importActual<typeof import('keepkey-vault-sdk')>('keepkey-vault-sdk');
     stores.create.mockImplementation((cfg: any) => KeepKeySdk.create(cfg));
     fetcher.mockImplementation(async (url: string, opts?: RequestInit) => {
       const bearer = String((opts?.headers as Record<string, string> | undefined)?.Authorization ?? '');
