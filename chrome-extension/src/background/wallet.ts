@@ -8,7 +8,7 @@ import { getDefaultPaths, type PathConfig } from './chainConfig';
 import { applyDeviceTimeouts } from './vaultTimeouts';
 import { normalizePubkeyRows } from './utxoDerive';
 import { readFromVault, isVaultLockedError, type VaultConnectionState } from './vaultDeviceAccess';
-import { keepKeyApiKeyStorage, pubkeyStorage } from '@extension/storage';
+import { keepKeyApiKeyStorage, pubkeyStorage, vaultClientIdStorage } from '@extension/storage';
 
 const TAG = ' | wallet | ';
 const PROBE_TIMEOUT_MS = 5000;
@@ -127,6 +127,44 @@ async function probeVaultAuth(apiKey?: string): Promise<VaultAuthStatus> {
   return 'unreachable';
 }
 
+const SERVICE_NAME = 'KeepKey Browser Extension';
+const SERVICE_IMAGE_URL = 'https://pioneers.dev/coins/keepkey.png';
+
+/** This install's pairing clientId: generated once, then kept in extension storage. */
+async function getPairingClientId(): Promise<string> {
+  const existing = await vaultClientIdStorage.get();
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  await vaultClientIdStorage.set(id);
+  return id;
+}
+
+/**
+ * Ask KeepKey Desktop for a key (the user approves in Desktop). We pair here
+ * instead of letting KeepKeySdk.create() do it because the SDK sends no
+ * clientId: without one, Desktop mints a new key on every re-pair. With the
+ * stable clientId it hands back this install's existing pairing.
+ */
+async function pairWithVault(): Promise<string> {
+  const resp = await fetch(`${VAULT_BASE_URL}/auth/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: SERVICE_NAME,
+      url: '',
+      imageUrl: SERVICE_IMAGE_URL,
+      clientId: await getPairingClientId(),
+    }),
+    signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
+  });
+  if (!resp.ok) {
+    throw Object.assign(new Error(`Pairing failed: ${await resp.text().catch(() => '')}`), { status: resp.status });
+  }
+  const data = await resp.json().catch(() => ({}) as any);
+  if (typeof data?.apiKey !== 'string' || !data.apiKey) throw new Error('Pairing response missing apiKey');
+  return data.apiKey;
+}
+
 /**
  * Populate state from the pubkey cache when the vault is unreachable, so the
  * dashboard keeps showing last-good data instead of an error while the 5s
@@ -243,23 +281,25 @@ async function doInit(): Promise<WalletState> {
     // Only drop the saved key when the vault is up AND explicitly rejected it —
     // the sole case where a fresh pairing is genuinely required.
     let keyForSdk = savedApiKey;
-    if (authStatus === 'invalid' && savedApiKey) {
-      console.warn(tag, 'Vault rejected saved key — clearing it so we pair once');
-      keyForSdk = undefined;
-      try {
-        await keepKeyApiKeyStorage.saveApiKey('');
-      } catch {
-        /* ignore */
+    if (authStatus === 'invalid') {
+      if (savedApiKey) {
+        console.warn(tag, 'Vault rejected saved key — clearing it so we pair once');
+        try {
+          await keepKeyApiKeyStorage.saveApiKey('');
+        } catch {
+          /* ignore */
+        }
       }
+      // Pair ourselves with the stable clientId; the SDK then gets a valid key
+      // and skips its own pairing. No device needed.
+      keyForSdk = await pairWithVault();
     }
 
-    // Create SDK instance (pairs with vault on localhost:1646 only when keyForSdk
-    // is undefined — i.e. no key or a vault-rejected key; no device needed).
     const sdk = await KeepKeySdk.create({
       apiKey: keyForSdk,
       baseUrl: VAULT_BASE_URL,
-      serviceName: 'KeepKey Browser Extension',
-      serviceImageUrl: 'https://pioneers.dev/coins/keepkey.png',
+      serviceName: SERVICE_NAME,
+      serviceImageUrl: SERVICE_IMAGE_URL,
     });
 
     // Sign routes default to the SDK's 30s deadline; give them device time.

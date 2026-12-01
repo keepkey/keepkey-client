@@ -1,6 +1,7 @@
 import { createStorage, StorageType, type BaseStorage, SessionAccessLevel } from './base';
 import {
   keepKeyApiKeyStorage,
+  vaultClientIdStorage,
   agentModeStorage,
   agentControlStorage,
   requestStorage,
@@ -27,6 +28,7 @@ export type { DeviceInfo, StoredPubkeys, PubkeyStorageType } from './pubkeyStora
 export {
   chainIdStorage,
   keepKeyApiKeyStorage,
+  vaultClientIdStorage,
   agentModeStorage,
   agentControlStorage,
   web3ProviderStorage,
