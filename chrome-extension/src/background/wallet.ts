@@ -4,6 +4,7 @@ import { SIGNING_TIMEOUT_MS } from '../signingTimeouts';
  * Replaces Pioneer SDK for signing, address derivation, and pubkey management.
  */
 import { KeepKeySdk } from 'keepkey-vault-sdk';
+import { v4 as uuidv4 } from 'uuid';
 import { getDefaultPaths, type PathConfig } from './chainConfig';
 import { applyDeviceTimeouts } from './vaultTimeouts';
 import { normalizePubkeyRows } from './utxoDerive';
@@ -134,7 +135,7 @@ const SERVICE_IMAGE_URL = 'https://pioneers.dev/coins/keepkey.png';
 async function getPairingClientId(): Promise<string> {
   const existing = await vaultClientIdStorage.get();
   if (existing) return existing;
-  const id = crypto.randomUUID();
+  const id = uuidv4();
   await vaultClientIdStorage.set(id);
   return id;
 }
