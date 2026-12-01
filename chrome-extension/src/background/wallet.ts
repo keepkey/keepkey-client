@@ -166,6 +166,44 @@ async function pairWithVault(): Promise<string> {
 }
 
 /**
+ * The SDK re-pairs on ANY 403, without a clientId. Desktop also answers 403
+ * when the user rejects a signature or a feature is off, so each refusal put
+ * up a pairing prompt and swapped in a new, unsaved key. Replace the SDK's
+ * re-pair so it only runs when Desktop actually rejects the key, and then
+ * through pairWithVault. A refusal keeps its 403.
+ *
+ * Known gap: KeepKeySdk.create() can still pair without a clientId if its own
+ * key check hits a network blip right after probeVaultAuth passed. The client
+ * does not exist before create() returns, so that call cannot be patched.
+ */
+function guardSdkRePair(sdk: any): boolean {
+  const client = sdk?.getClient?.();
+  if (!client || typeof client.getApiKey !== 'function' || typeof client.setApiKey !== 'function') return false;
+  let inFlight: Promise<boolean> | null = null;
+  client.tryRePair = () => {
+    inFlight ??= rePairIfKeyRejected(client).finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+  return true;
+}
+
+async function rePairIfKeyRejected(client: any): Promise<boolean> {
+  if ((await probeVaultAuth(client.getApiKey() || undefined)) !== 'invalid') return false;
+  try {
+    const key = await pairWithVault();
+    client.setApiKey(key);
+    await keepKeyApiKeyStorage.saveApiKey(key);
+    state.paired = true;
+    return true;
+  } catch (e) {
+    console.warn(TAG, 'Re-pair failed:', (e as Error)?.message || e);
+    return false;
+  }
+}
+
+/**
  * Populate state from the pubkey cache when the vault is unreachable, so the
  * dashboard keeps showing last-good data instead of an error while the 5s
  * health poll waits for the vault to return. No SDK is created — signing stays
@@ -305,6 +343,9 @@ async function doInit(): Promise<WalletState> {
     // Sign routes default to the SDK's 30s deadline; give them device time.
     if (!applyDeviceTimeouts(sdk)) {
       console.warn(tag, 'Could not extend vault signing timeout; device signatures abort after 30s');
+    }
+    if (!guardSdkRePair(sdk)) {
+      console.warn(tag, 'Could not guard SDK re-pair; a refused request may prompt to pair');
     }
     state.sdk = sdk;
     state.paired = true;
