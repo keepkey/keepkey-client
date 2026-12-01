@@ -19,6 +19,7 @@ import { requestStorage } from '@extension/storage';
 import { v4 as uuidv4 } from 'uuid';
 import * as wallet from '../wallet';
 import { createProviderRpcError, createTimeoutError } from '../utils';
+import { signatureComplete } from '../signatureComplete';
 import { requireMessageSigningFirmware } from '../firmware';
 
 const TAG = ' | tonHandler | ';
@@ -586,7 +587,7 @@ export const handleTonRequest = async (
       } catch (e) {
         console.warn(tag, 'Failed to persist TON message signature:', e);
       }
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
 
       return { publicKey, signature };
     }
