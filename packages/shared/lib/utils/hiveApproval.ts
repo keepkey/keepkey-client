@@ -449,18 +449,12 @@ export function hiveOpsChecks(ops: [string, Record<string, any>][]): HiveCheck[]
     }
   });
   const bytes = estimateHiveTxBytes(ops);
-  let stringBytes = 0;
-  const strings = (v: unknown) => {
-    if (typeof v === 'string') stringBytes += utf8Bytes(v);
-    else if (Array.isArray(v)) v.forEach(strings);
-    else if (v && typeof v === 'object') Object.values(v).forEach(strings);
-  };
-  ops.forEach(([, p]) => strings(p));
-  if (stringBytes > HIVE_MAX_TX_BYTES) {
+  // Block on the whole serialized tx: Desktop's serializer and the firmware refuse anything over the limit.
+  if (bytes > HIVE_MAX_TX_BYTES) {
     checks.push({
       status: 'block',
       title: `Too long for KeepKey: about ${bytes} bytes (limit ${HIVE_MAX_TX_BYTES})`,
-      detail: 'Shorten the text, or sign with the browser posting key.',
+      detail: 'Shorten the text.',
       deviceOnly: true,
     });
   } else if (bytes > HIVE_MAX_TX_BYTES - 150) {
@@ -505,14 +499,8 @@ function messageChecks(text: string | undefined, printable: boolean): HiveCheck[
   return checks;
 }
 
-/** Printable text: no C0 controls except tab/LF/CR, no DEL, no U+FFFD replacement char. */
-const isPrintableText = (s: string) => {
-  for (const ch of s) {
-    const c = ch.codePointAt(0) ?? 0;
-    if ((c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) || c === 0x7f || c === 0xfffd) return false;
-  }
-  return true;
-};
+/** Printable ASCII only (0x20–0x7e): the firmware refuses anything else after the user approved. */
+export const isPrintableText = (s: string) => /^[\x20-\x7e]*$/.test(s);
 
 /** Login challenges: a "login"/"sign in" title or message, or a bare token. */
 function messagePurpose(text: string, title: string, site?: string): string | undefined {

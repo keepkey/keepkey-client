@@ -7,6 +7,7 @@ import { Contract, parseEther, Transaction } from 'ethers';
 import type { ProviderRpcError } from '../utils';
 import { reportActivityToVault } from '../activityReport';
 import { createProviderRpcError } from '../utils';
+import { signatureComplete } from '../signatureComplete';
 import {
   requestStorage,
   web3ProviderStorage,
@@ -937,6 +938,9 @@ const handleSigningMethods = async (
   console.log(tag, 'requireApproval result:', result);
 
   if (result.success) {
+    // Same rule as the card (agent approvals skip the card): a reverting tx has no
+    // final fee fields, so it would fail the report check only after the device signed.
+    if (revertWarning) throw createProviderRpcError(4200, `This transaction would fail on-chain: ${revertWarning}`);
     //TODO reload the params from storage (it may have updated!)
     const approvalResponse = await processApprovedEvent(method, params, KEEPKEY_WALLET, ADDRESS, requestInfo.id);
     return approvalResponse;
@@ -1341,11 +1345,7 @@ const signMessage = async (message: any, KEEPKEY_WALLET: any, ADDRESS: string, e
     const signatureHex = await signEthereumMessage(sdk, wallet.getPubkeys(), ADDRESS, message);
 
     // Notify popup that signature is complete
-    chrome.runtime.sendMessage({
-      action: 'signature_complete',
-      eventId,
-      signature: signatureHex,
-    });
+    signatureComplete(eventId, { signature: signatureHex });
 
     return signatureHex;
   } catch (e) {
@@ -1566,11 +1566,7 @@ const signTypedData = async (params: any, KEEPKEY_WALLET: any, ADDRESS: string, 
     );
 
     // Notify popup that signature is complete
-    chrome.runtime.sendMessage({
-      action: 'signature_complete',
-      eventId,
-      signature: signatureHex,
-    });
+    signatureComplete(eventId, { signature: signatureHex });
 
     return signatureHex;
   } catch (e) {

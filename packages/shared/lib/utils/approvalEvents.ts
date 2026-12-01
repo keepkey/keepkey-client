@@ -46,7 +46,7 @@ export type PendingPick<E extends ApprovalEventLike> = {
 
 /**
  * Which stored event the panel shows. A request still waiting for a decision
- * wins; otherwise the newest of the rest (in progress, or finished) — a
+ * wins, unless it is older than one already signing (then the signing one shows); otherwise the newest of the rest (in progress, or finished) — a
  * finished event only while nothing newer has come in after it; once the page has moved
  * on, its success/error page belongs in history, not back on screen.
  * `events` is in storage (insertion) order, oldest first.
@@ -66,11 +66,17 @@ export function pickPendingEvent<E extends ApprovalEventLike>(
   const superseded = fresh.filter((ev, i) => approvalPhase(ev) === 'finished' && i < fresh.length - 1);
   const live = fresh.filter(ev => !superseded.includes(ev));
   const newestFirst = [...live].reverse();
+  // While a request is signing, older waiting requests stay hidden: showing one
+  // would let it be approved mid-sign and drop the signing card's completion.
+  let signingAt = -1;
+  live.forEach((ev, i) => {
+    if (approvalPhase(ev) === 'in_progress') signingAt = i;
+  });
   return {
     show:
-      newestFirst.find(ev => approvalPhase(ev) === 'actionable') ??
-      // Otherwise the newest of in-progress / finished: a send that just
-      // completed keeps its success page even while an older one still signs.
+      newestFirst.find(ev => approvalPhase(ev) === 'actionable' && live.indexOf(ev) > signingAt) ??
+      live[signingAt] ??
+      // Otherwise the newest finished: a send that just completed keeps its success page.
       newestFirst[0] ??
       null,
     expired,

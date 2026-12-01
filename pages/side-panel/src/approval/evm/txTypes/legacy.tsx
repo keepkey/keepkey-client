@@ -1,7 +1,6 @@
 import { Box, Flex, Link, Switch, Text } from '@chakra-ui/react';
 import React, { useState, useEffect } from 'react';
 import { getExplorerAddressUrl } from '@extension/shared/lib/utils/explorerUrls';
-import { shortAddresses } from '../../clearSignFormat';
 import { tokens, fonts } from '../../../styles/tokens';
 import { EVM_NATIVE_GAS, KNOWN_EVM_CHAINS } from '../../../components/header/headerConstants';
 import { MicroLabel } from '../../../components/v2/primitives';
@@ -66,10 +65,10 @@ export default function LegacyTx({ transaction }: any) {
         {to ? (
           explorerUrl ? (
             <Link href={explorerUrl} isExternal color={tokens.text} _hover={{ color: tokens.accent }}>
-              {shortAddresses(to)} ↗
+              {to} ↗
             </Link>
           ) : (
-            shortAddresses(to)
+            to
           )
         ) : (
           '—'

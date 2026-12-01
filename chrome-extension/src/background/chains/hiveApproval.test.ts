@@ -373,9 +373,17 @@ describe('requestSignBuffer: control characters', () => {
     });
     expect(v.message?.printable).toBe(false);
     expect(v.checks[0].status).toBe('block');
+    // Firmware accepts printable ASCII only (0x20–0x7e): no tab/newline, no non-ASCII.
+    for (const bad of ['line one\nline two', 'a\tb', 'café']) {
+      const v2 = buildHiveApprovalView({
+        type: 'signBuffer',
+        unsignedTx: { from: 'a', messageUtf8: bad, role: 'posting' },
+      });
+      expect(v2.message?.printable).toBe(false);
+    }
     const ok = buildHiveApprovalView({
       type: 'signBuffer',
-      unsignedTx: { from: 'a', messageUtf8: 'line one\nline two\ttab', role: 'posting' },
+      unsignedTx: { from: 'a', messageUtf8: 'Log in to example.com #42', role: 'posting' },
     });
     expect(ok.message?.printable).toBe(true);
   });

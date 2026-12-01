@@ -4,6 +4,7 @@ import { requestStorage, assetContextStorage } from '@extension/storage';
 import { v4 as uuidv4 } from 'uuid';
 import * as wallet from '../wallet';
 import { createProviderRpcError, createTimeoutError } from '../utils';
+import { signatureComplete } from '../signatureComplete';
 import { requireMessageSigningFirmware } from '../firmware';
 
 const TAG = ' | tronHandler | ';
@@ -834,7 +835,7 @@ export const handleTronRequest = async (
       // `transaction_complete` (that's for flows where we also broadcast
       // and have a txHash) — for dApp signing the broadcast happens
       // client-side and the dApp's own UI confirms success.
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
 
       return signedTx;
     }
@@ -910,7 +911,7 @@ export const handleTronRequest = async (
       } catch (e) {
         console.warn(tag, 'Failed to persist Tron message signature:', e);
       }
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
 
       return result;
     }
@@ -1026,7 +1027,7 @@ export const handleTronRequest = async (
       } catch (e) {
         console.warn(tag, 'Failed to persist Tron typed-hash signature:', e);
       }
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
       return result;
     }
 

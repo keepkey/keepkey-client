@@ -739,6 +739,7 @@ async function fetchBalancesFromPioneer(refreshReason: RefreshReason): Promise<a
           color: b.color || undefined,
           isNative: true,
           address: b.address || b.pubkey || '',
+          pubkey: b.pubkey || '', // carry matching is per caip+pubkey (portfolioBalances.ts)
         };
       });
 
@@ -767,6 +768,7 @@ async function fetchBalancesFromPioneer(refreshReason: RefreshReason): Promise<a
           isNative: false,
           token: true,
           address: t.pubkey || t.address || '',
+          pubkey: t.pubkey || '',
           contractAddress: contractMatch ? contractMatch[1] : t.contract || t.contractAddress || '',
         });
       }

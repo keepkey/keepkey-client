@@ -147,6 +147,16 @@ describe('stored lifecycle decides the panel (ghost approvals)', () => {
     expect(initialApprovalView(signing).mode).toBe('in_progress');
   });
 
+  it('an approved request keeps the panel while older requests still wait (Safe queue A1–A3, A3 approved)', () => {
+    const a1 = ev('a1', { timestamp: at('18:40:00') });
+    const a2 = ev('a2', { timestamp: at('18:40:01') });
+    const a3 = ev('a3', { status: 'approved', timestamp: at('18:40:02') });
+    expect(pickPendingEvent([a1, a2, a3], NOW, MAX).show?.id).toBe('a3');
+    // A3 done: the older waiting request comes back.
+    const a3done = ev('a3', { status: 'approved', txid: '0xa3', timestamp: at('18:40:02') });
+    expect(pickPendingEvent([a1, a2, a3done], NOW, MAX).show?.id).toBe('a2');
+  });
+
   it('a just-completed send keeps its success page while it is the newest event', () => {
     const done = ev('a', { status: 'approved', txid: '0xa', timestamp: at('18:41:00') });
     const pick = pickPendingEvent([done], NOW, MAX);

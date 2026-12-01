@@ -21,7 +21,7 @@ import {
   useToast,
 } from '@chakra-ui/react';
 import { ArrowUpIcon, ArrowDownIcon, ChevronLeftIcon, RepeatIcon } from '@chakra-ui/icons';
-import { withErrorBoundary, withSuspense } from '@extension/shared';
+import { withErrorBoundary, withSuspense, groupAllocationByAsset, pickPendingEvent } from '@extension/shared';
 import { approvalStorage, requestStorage } from '@extension/storage';
 
 import Connect from './components/Connect';
@@ -38,7 +38,6 @@ import NetworkAccountHeader from './components/NetworkAccountHeader';
 import RollingBalance from './components/v2/RollingBalance';
 import AllocationBar, { type AllocationSegment } from './components/v2/AllocationBar';
 import { colorForSymbol } from './styles/assetColor';
-import { groupAllocationByAsset, pickPendingEvent } from '@extension/shared';
 import { getNetworkName } from './components/header/headerConstants';
 import Transaction from './approval/Transaction';
 

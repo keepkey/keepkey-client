@@ -4,10 +4,12 @@ import { requestStorage } from '@extension/storage';
 import { v4 as uuidv4 } from 'uuid';
 import * as wallet from '../wallet';
 import { createProviderRpcError, createTimeoutError } from '../utils';
-import { requireHiveFirmware } from '../firmware';
+import { signatureComplete } from '../signatureComplete';
+import { requireHiveFirmware, REQUIRED_HIVE_SIGN } from '../firmware';
 import { SUPPORTED_OPS, opSummary } from './hiveOps';
 import { pioneerFetch } from '../pioneerKey';
 import { createHiveSitePermissions } from './hiveSitePermissions';
+import { isPrintableText } from '@extension/shared';
 
 const hiveSites = createHiveSitePermissions({
   get: async (k: string) => (await chrome.storage.local.get(k))?.[k],
@@ -410,9 +412,22 @@ export function buildHiveUiRows(info: HiveAccountInfo | null) {
   return { pubkey, asset, balance, hbdAsset, hbdBalance, holdings };
 }
 
+/** Reject a request for another account. Only a site the user connected learns which account we control. */
+async function assertControlsAccount(username: string | undefined, controlled: string, requestInfo: any, suffix = '') {
+  if (!username || username === controlled) return;
+  const connected = await hiveSites.isGranted(requestInfo?.origin, controlled);
+  throw createProviderRpcError(
+    4100,
+    connected
+      ? `This KeepKey controls @${controlled}, not @${username}${suffix}`
+      : `This KeepKey does not control @${username}${suffix}`,
+  );
+}
+
 /** Build the event object for the side-panel approval flow */
 function buildEvent(requestInfo: any, method: string, params: any[]) {
-  if (!requestInfo.id) requestInfo.id = uuidv4();
+  // Never trust the page's id: two tabs reusing one would resolve each other's approval.
+  requestInfo.id = uuidv4();
   return {
     id: requestInfo.id,
     networkId: HIVE_NETWORK_ID,
@@ -501,12 +516,7 @@ async function hiveTransfer(
   if (enforce === true && !username) {
     throw createProviderRpcError(-32602, 'enforce=true requires a username');
   }
-  if (username && username !== from.name) {
-    throw createProviderRpcError(
-      4100,
-      `This KeepKey controls @${from.name}, not @${username}${enforce ? ' (account enforced by the dApp)' : ''}`,
-    );
-  }
+  await assertControlsAccount(username, from.name, requestInfo, enforce ? ' (account enforced by the dApp)' : '');
 
   const txParamsResp = await fetch(`${PIONEER_URL}/api/v1/hive/tx-params`, {
     signal: AbortSignal.timeout(20_000),
@@ -650,11 +660,14 @@ async function hiveSignBuffer(
     /* not JSON — sign the raw string */
   }
 
-  await requireHiveFirmware('Hive message signing');
-  const from = await getHiveAccount();
-  if (username && username !== from.name) {
-    throw createProviderRpcError(4100, `This KeepKey controls @${from.name}, not @${username}`);
+  // Same rule as the approval card and the firmware: printable ASCII text only, refused before any card.
+  if (!isText || !isPrintableText(payload)) {
+    throw createProviderRpcError(4200, 'KeepKey signs readable text only (printable ASCII)');
   }
+
+  await requireHiveFirmware('Hive message signing', REQUIRED_HIVE_SIGN);
+  const from = await getHiveAccount();
+  await assertControlsAccount(username, from.name, requestInfo);
 
   const event = buildEvent(requestInfo, 'signBuffer', params);
   (event as any).unsignedTx = {
@@ -690,7 +703,7 @@ async function hiveSignBuffer(
   const { signature, public_key } = await resp.json();
   if (!signature) throw createProviderRpcError(-32603, 'Vault returned no Hive message signature');
 
-  chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+  signatureComplete(requestInfo.id);
 
   // Keychain shape: result = signature hex, publicKey beside it. data.username
   // names the signing account (a dApp may have sent an empty username).
@@ -760,11 +773,9 @@ async function hiveSignAndBroadcastOps(
     }
   }
 
-  await requireHiveFirmware('Hive operations');
+  await requireHiveFirmware('Hive operations', REQUIRED_HIVE_SIGN);
   const from = await getHiveAccount();
-  if (username && username !== from.name) {
-    throw createProviderRpcError(4100, `This KeepKey controls @${from.name}, not @${username}`);
-  }
+  await assertControlsAccount(username, from.name, requestInfo);
 
   const event = buildEvent(requestInfo, displayType, params);
   (event as any).unsignedTx = {
@@ -863,7 +874,7 @@ export const handleHiveRequest = async (
       (event as any).unsignedTx = { from: name, origin };
       await requestUserApproval(event, requestInfo, 'requestAccount', params, requireApproval);
       await hiveSites.grant(origin, name);
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
       return name;
     }
     case 'hive_getAccount': {

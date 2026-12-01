@@ -1,6 +1,6 @@
 import React from 'react';
 import { Box, Collapse, Flex, Stack, Text, useDisclosure } from '@chakra-ui/react';
-import { decodedRows, isRiskFinding, shortAddresses, tidy } from './clearSignFormat';
+import { decodedRows, isRiskFinding, tidy } from './clearSignFormat';
 import { tokens, fonts } from '../styles/tokens';
 import { Chip, KvRow, Muted, SectionLabel, Surface, ToneDot, type Tone } from './ui';
 
@@ -154,6 +154,16 @@ export default function ClearSignReportCard({ report, error }: { report?: any; e
                 <Text as="span" color={amount.startsWith('-') ? tokens.bad : tokens.good}>
                   {amount}
                 </Text>
+                {/* Full owner + asset id, so a look-alike token or a second account can't hide behind the symbol. */}
+                <Text color={tokens.faint} fontSize="11px">
+                  {change.account ? `Account: ${change.account}` : null}
+                  {change.asset?.id ? (
+                    <>
+                      <br />
+                      Asset: {change.asset.id}
+                    </>
+                  ) : null}
+                </Text>
               </KvRow>
             );
           })}
@@ -173,10 +183,10 @@ export default function ClearSignReportCard({ report, error }: { report?: any; e
                 </Text>
               </Flex>
               <KvRow label="Spender" title={change.authority}>
-                {shortAddresses(String(change.authority ?? ''))}
+                {String(change.authority ?? '')}
               </KvRow>
               <KvRow label="Token" title={change.assetOrAccount} last>
-                {shortAddresses(String(change.assetOrAccount ?? ''))}
+                {String(change.assetOrAccount ?? '')}
               </KvRow>
             </Box>
           ))}

@@ -44,14 +44,18 @@ export function EvmTransaction({ transaction, reloadEvents, handleResponse }: an
   const feeBlocked = !!feeWarning && !feeChoice;
   const siweBlocked = siweDanger && !siweAck;
   const vaultBlocked = transaction?.clearSignReport?.protectionLevel === 'P0';
-  const approveBlocked = feeBlocked || siweBlocked || vaultBlocked;
+  // The fee fields aren't final after a revert, so the signed tx would never match the report.
+  const revertBlocked = !!transaction?.revertWarning;
+  const approveBlocked = feeBlocked || siweBlocked || vaultBlocked || revertBlocked;
   const blockReason = vaultBlocked
     ? 'Vault blocked this transaction'
-    : siweBlocked
-      ? 'Confirm the sign-in warning above'
-      : feeBlocked
-        ? 'Pick a fee strategy in the warning above'
-        : undefined;
+    : revertBlocked
+      ? 'This transaction would fail on-chain'
+      : siweBlocked
+        ? 'Confirm the sign-in warning above'
+        : feeBlocked
+          ? 'Pick a fee strategy in the warning above'
+          : undefined;
 
   const isMessage =
     transaction.type === 'personal_sign' ||
