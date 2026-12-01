@@ -1,6 +1,6 @@
 {
   "name": "@extension/devtools",
-  "version": "0.0.41",
+  "version": "0.0.42",
   "description": "chrome extension - devtools",
   "private": true,
   "sideEffects": true,
