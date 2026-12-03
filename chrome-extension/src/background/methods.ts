@@ -192,7 +192,7 @@ export const handleWalletRequest = async (
   method: string,
   params: any[],
   __KEEPKEY_WALLET: any,
-  ADDRESS: string,
+  getActiveAddress: () => string,
 ): Promise<any> => {
   const startedAt = Date.now();
   const origin = requestInfo?.siteUrl || requestInfo?.href || '';
@@ -200,7 +200,7 @@ export const handleWalletRequest = async (
   try {
     const route = () =>
       withServiceWorkerKeepAlive(() =>
-        routeWalletRequest(requestInfo, chain, method, params, __KEEPKEY_WALLET, ADDRESS),
+        routeWalletRequest(requestInfo, chain, method, params, __KEEPKEY_WALLET, getActiveAddress),
       );
     // Key computed before routing: handlers fill nonce/gas into params.
     const result = shouldDedupe(method)
@@ -229,8 +229,9 @@ const routeWalletRequest = async (
   method: string,
   params: any[],
   __KEEPKEY_WALLET: any,
-  ADDRESS: string,
+  getActiveAddress: () => string,
 ): Promise<any> => {
+  const ADDRESS = getActiveAddress();
   const tag = ' | handleWalletRequest | ';
   try {
     console.log(tag, 'id:', requestInfo.id);
@@ -241,7 +242,15 @@ const routeWalletRequest = async (
 
     switch (chain) {
       case 'ethereum': {
-        return await handleEthereumRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);
+        return await handleEthereumRequest(
+          method,
+          params,
+          requestInfo,
+          ADDRESS,
+          __KEEPKEY_WALLET,
+          requireApproval,
+          getActiveAddress,
+        );
         break;
       }
       case 'bitcoin': {

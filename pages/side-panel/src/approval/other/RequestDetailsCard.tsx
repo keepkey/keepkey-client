@@ -254,6 +254,12 @@ export default function RequestDetailsCard({ transaction }: any) {
               <Tbody>
                 <Tr>
                   <Td>
+                    <Badge>From</Badge>
+                  </Td>
+                  <Td wordBreak="break-all">{unsignedTx.from}</Td>
+                </Tr>
+                <Tr>
+                  <Td>
                     <Badge>Contract:</Badge>
                   </Td>
                   <Td wordBreak="break-all">{unsignedTx?.contractAddress || 'N/A'}</Td>
@@ -439,6 +445,22 @@ export default function RequestDetailsCard({ transaction }: any) {
         <Box mb={2}>
           <Table variant="simple" size="sm">
             <Tbody>
+              {transaction.chain === 'tron' && unsignedTx?.from && (
+                <Tr>
+                  <Td>
+                    <Badge>From</Badge>
+                  </Td>
+                  <Td wordBreak="break-all">{unsignedTx.from}</Td>
+                </Tr>
+              )}
+              {kind === 'trc20-transfer' && unsignedTx?.contractAddress && (
+                <Tr>
+                  <Td>
+                    <Badge>Token contract</Badge>
+                  </Td>
+                  <Td wordBreak="break-all">{unsignedTx.contractAddress}</Td>
+                </Tr>
+              )}
               <Tr>
                 <Td>
                   <Badge>To:</Badge>

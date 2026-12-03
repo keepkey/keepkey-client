@@ -18,7 +18,8 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import { ChainToNetworkId, caipToNetworkId, networkIdToIcon } from '../chainConfig';
 import * as wallet from '../wallet';
-import { signEthereumMessage } from '../evmIdentity';
+import { evmSigningFields, normalizeEvmRequest, verifySignedEvmTransaction } from './evmApproval';
+import { ethereumAccountPath, signEthereumMessage } from '../evmIdentity';
 import { buildFeeWarning, getFeeFloor, getPriorityFeeFloor, type FeeChoice, type FeeWarning } from './feeFloors';
 import { openSidePanel, setApprovalBadge } from '../popup';
 import { getChainInfo, makeStaticProvider } from './registry';
@@ -34,10 +35,10 @@ import {
   type TypedDataSummary,
 } from './evmTypedData';
 import { assertDappChainMatchesProvider, assertProviderMatchesCaip } from './providerGuard';
-import { assertMatchingClearSignReport, getClearSignReport, type ClearSignReport } from '../clearSignReport';
+import { getClearSignReport, type ClearSignReport } from '../clearSignReport';
 import { checkSiwe, eip191Text, type SiweCheck } from './siwe';
 import { methodNotAvailableMessage, walletGetCapabilities } from './eip5792';
-import { isRevertError, revertCardMessage, revertMessage, revertReason } from '@extension/shared';
+import { isRevertError, revertCardMessage, revertReason } from '@extension/shared';
 
 const TAG = ' | ethereumHandler | ';
 const DOMAIN_WHITE_LIST = [];
@@ -764,6 +765,7 @@ const handleSigningMethods = async (
   ADDRESS: any,
   KEEPKEY_WALLET: any,
   requireApproval: any,
+  getActiveAddress: () => string,
 ) => {
   const tag = TAG + ` | handleSigningMethods | `;
   console.log(tag, 'method:', method);
@@ -775,10 +777,13 @@ const handleSigningMethods = async (
   console.log(tag, 'networkId:', networkId);
   if (!networkId) throw Error('Failed to set context before sending!');
   // Require user approval
-  const unsignedTx = params[0];
-  if (method === 'eth_sendTransaction' || method === 'eth_signTransaction') {
+  const isTransaction = method === 'eth_sendTransaction' || method === 'eth_signTransaction';
+  let unsignedTx = params[0];
+  if (isTransaction) {
     // Refuse before the card opens: it would show the provider chain, not the dApp's.
     assertDappChainMatchesProvider(unsignedTx?.chainId, currentProvider);
+    unsignedTx = normalizeEvmRequest(unsignedTx, ADDRESS, currentProvider?.chainId);
+    params = [unsignedTx];
   }
   requestInfo.id = uuidv4();
 
@@ -790,9 +795,9 @@ const handleSigningMethods = async (
   // an in-flight one (the EIP-1559 replacement-underpriced footgun).
   let feeWarning: FeeWarning | null = null;
   let nonceInfo: { latest: number; pending: number; willReplace: boolean } | null = null;
-  if ((method === 'eth_sendTransaction' || method === 'eth_signTransaction') && unsignedTx) {
+  if (isTransaction) {
     try {
-      const fromAddr = unsignedTx.from || ADDRESS;
+      const fromAddr = unsignedTx.from;
       // Run all four reads against the same provider per failover
       // attempt — cleaner UX than splitting them across URLs (which
       // would risk inconsistent baseFee/nonce snapshots) and the
@@ -853,40 +858,20 @@ const handleSigningMethods = async (
   let clearSignReport: ClearSignReport | undefined;
   let clearSignReportError: string | undefined;
   let revertWarning: string | undefined;
-  if ((method === 'eth_sendTransaction' || method === 'eth_signTransaction') && unsignedTx) {
+  if (isTransaction) {
     try {
-      const rawChainId = unsignedTx.chainId ?? currentProvider?.chainId ?? String(networkId).split(':')[1];
-      const chainId =
-        typeof rawChainId === 'string' && rawChainId.startsWith('0x') ? parseInt(rawChainId, 16) : Number(rawChainId);
-      // The report fingerprint must describe the request that will actually be
-      // signed, including wallet-owned nonce, gas and fee fields.
-      unsignedTx.chainId = rawChainId;
-      unsignedTx.from = unsignedTx.from || ADDRESS;
+      await finalizeEvmTransactionFields(unsignedTx, tag);
+    } catch (e) {
+      if (!isRevertError(e)) throw e;
+      revertWarning = revertCardMessage(e);
+    }
+    if (!revertWarning) {
+      const fields = evmSigningFields(unsignedTx);
       try {
-        await finalizeEvmTransactionFields(unsignedTx, tag);
-      } catch (e) {
-        // Gas estimation reverted: tell the user on the card, plainly,
-        // instead of burying it in the report error.
-        if (!isRevertError(e)) throw e;
-        revertWarning = revertCardMessage(e);
-        console.warn(tag, 'simulation reverted:', (e as any)?.message || e);
+        clearSignReport = await getClearSignReport({ chain: 'evm', ...fields });
+      } catch (e: any) {
+        clearSignReportError = e?.message || String(e);
       }
-      clearSignReport = await getClearSignReport({
-        chain: 'evm',
-        chainId,
-        from: unsignedTx.from || ADDRESS,
-        ...(unsignedTx.to ? { to: unsignedTx.to } : {}),
-        ...(unsignedTx.data || unsignedTx.input ? { data: unsignedTx.data || unsignedTx.input } : {}),
-        ...(unsignedTx.value ? { value: unsignedTx.value } : {}),
-        ...(unsignedTx.nonce ? { nonce: unsignedTx.nonce } : {}),
-        ...(unsignedTx.gas || unsignedTx.gasLimit ? { gas: unsignedTx.gas || unsignedTx.gasLimit } : {}),
-        ...(unsignedTx.gasPrice ? { gasPrice: unsignedTx.gasPrice } : {}),
-        ...(unsignedTx.maxFeePerGas ? { maxFeePerGas: unsignedTx.maxFeePerGas } : {}),
-        ...(unsignedTx.maxPriorityFeePerGas ? { maxPriorityFeePerGas: unsignedTx.maxPriorityFeePerGas } : {}),
-      });
-    } catch (e: any) {
-      clearSignReportError = e?.message || String(e);
-      console.warn(tag, 'ClearSign report unavailable:', clearSignReportError);
     }
   }
 
@@ -927,26 +912,96 @@ const handleSigningMethods = async (
     status: 'request',
     timestamp: new Date().toISOString(),
   };
-  console.log(tag, 'Requesting approval for event:', event);
-  // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-  //@ts-expect-error
-  const eventSaved = await requestStorage.addEvent(event);
-  console.log(tag, 'eventSaved:', eventSaved);
-  if (!eventSaved) throw Error('Failed to create event!');
+  const approve = async () => {
+    // @ts-expect-error addEvent is untyped on the storage wrapper
+    if (!(await requestStorage.addEvent(event))) throw Error('Failed to create event!');
+    const result = await requireApproval(networkId, requestInfo, 'ethereum', method, event.request[0]);
+    if (!result?.success) throw createProviderRpcError(4200, 'User denied transaction');
+  };
 
-  const result = await requireApproval(networkId, requestInfo, 'ethereum', method, params[0]);
-  console.log(tag, 'requireApproval result:', result);
-
-  if (result.success) {
-    // Same rule as the card (agent approvals skip the card): a reverting tx has no
-    // final fee fields, so it would fail the report check only after the device signed.
-    if (revertWarning) throw createProviderRpcError(4200, `This transaction would fail on-chain: ${revertWarning}`);
-    //TODO reload the params from storage (it may have updated!)
-    const approvalResponse = await processApprovedEvent(method, params, KEEPKEY_WALLET, ADDRESS, requestInfo.id);
-    return approvalResponse;
-  } else {
-    throw createProviderRpcError(4200, 'User denied transaction');
+  if (!isTransaction) {
+    await approve();
+    return processApprovedEvent(method, params, KEEPKEY_WALLET, ADDRESS, requestInfo.id);
   }
+  if (revertWarning) {
+    await approve();
+    throw createProviderRpcError(4200, `This transaction would fail on-chain: ${revertWarning}`);
+  }
+
+  // Keep the approved fields and fingerprint in this request's closure across
+  // asynchronous UI and device calls. Storage supplies only the user's fee choice.
+  let fields = evmSigningFields(unsignedTx);
+  let fingerprint = clearSignReport?.transactionFingerprint;
+  const path = ethereumAccountPath(wallet.getPubkeys(), fields.from, true);
+  const checkCard = async () => {
+    if (event.clearSignReport?.protectionLevel === 'P0')
+      throw createProviderRpcError(4000, 'Vault blocked this transaction');
+    const stored = await requestStorage.getEventById(event.id);
+    if (
+      !stored?.unsignedTx?.from ||
+      stored.clearSignReport?.transactionFingerprint !== fingerprint ||
+      JSON.stringify(
+        evmSigningFields(normalizeEvmRequest(stored.unsignedTx, fields.from, stored.unsignedTx.chainId)),
+      ) !== JSON.stringify(fields)
+    ) {
+      throw createProviderRpcError(4000, 'Transaction changed since review');
+    }
+    return stored;
+  };
+  await approve();
+  const stored = await checkCard();
+  if (feeWarning) {
+    const choice: FeeChoice | undefined = stored.feeChoice;
+    if (!choice || !['custom', 'suggested', 'dapp'].includes(choice.source))
+      throw createProviderRpcError(4000, 'Select a transaction fee before signing');
+    if (choice.source === 'custom' && (!choice.customMaxFeePerGas || !choice.customMaxPriorityFeePerGas))
+      throw createProviderRpcError(4000, 'Incomplete custom transaction fee');
+    if (choice.source !== 'dapp') {
+      const updated = normalizeEvmRequest(
+        {
+          ...fields,
+          maxFeePerGas: choice.source === 'suggested' ? feeWarning.suggestedMaxFeePerGas : choice.customMaxFeePerGas,
+          maxPriorityFeePerGas:
+            choice.source === 'suggested'
+              ? feeWarning.suggestedMaxPriorityFeePerGas
+              : choice.customMaxPriorityFeePerGas,
+        },
+        fields.from,
+        fields.chainId,
+      );
+      const revised = evmSigningFields(updated);
+      if (JSON.stringify(revised) !== JSON.stringify(fields)) {
+        // Changed fees describe a new transaction. Review its report and card
+        // under a fresh decision id before the device can receive the request.
+        const report = await getClearSignReport({ chain: 'evm', ...revised });
+        await requestStorage.removeEventById(event.id);
+        event.id = requestInfo.id = uuidv4();
+        event.unsignedTx = updated;
+        event.request = [updated];
+        event.clearSignReport = report;
+        event.clearSignReportError = undefined;
+        event.feeWarning = null;
+        fields = revised;
+        fingerprint = report.transactionFingerprint;
+        await approve();
+        await checkCard();
+      }
+    }
+  }
+  const current = await web3ProviderStorage.getWeb3Provider();
+  assertDappChainMatchesProvider(fields.chainId, current);
+  if (
+    getActiveAddress().toLowerCase() !== fields.from.toLowerCase() ||
+    path.join() !== ethereumAccountPath(wallet.getPubkeys(), fields.from, true).join()
+  ) {
+    throw createProviderRpcError(4100, 'KeepKey signing account changed since approval');
+  }
+  const signed = await signTransaction(fields, path, requestInfo.id, fingerprint);
+  if (method === 'eth_signTransaction') {
+    signatureComplete(requestInfo.id);
+    return signed;
+  }
+  return sendApprovedTransaction(signed, fields.from, requestInfo.id, current);
 };
 
 const convertToHex = (amountInEther: string) => {
@@ -965,6 +1020,7 @@ const convertToHex = (amountInEther: string) => {
 const walletChosenFees = async (
   chainId: string | number,
   tag: string,
+  type?: string,
 ): Promise<{ maxFeePerGas?: string; maxPriorityFeePerGas?: string; gasPrice?: string }> => {
   const [feeData, latestBlock] = await withRpcFailover(p => Promise.all([p.getFeeData(), p.getBlock('latest')]), {
     tag: tag + ' walletChosenFees',
@@ -972,7 +1028,7 @@ const walletChosenFees = async (
   const baseFee: bigint | null = latestBlock?.baseFeePerGas ?? null;
   const floor = getFeeFloor(chainId, baseFee);
 
-  if (feeData.maxFeePerGas != null) {
+  if (type !== '0x0' && feeData.maxFeePerGas != null) {
     const tipFloor = getPriorityFeeFloor(chainId);
     const oracleTip = feeData.maxPriorityFeePerGas ?? 0n;
     const tip = oracleTip > tipFloor ? oracleTip : tipFloor;
@@ -1000,14 +1056,13 @@ const finalizeEvmTransactionFields = async (transaction: any, tag: string): Prom
     });
     transaction.nonce = '0x' + nonce.toString(16);
   }
-  if (!transaction.gasLimit && transaction.gas) transaction.gasLimit = transaction.gas;
   if (!transaction.gasLimit) {
     const estimated = await withRpcFailover(
       p =>
         p.estimateGas({
           from: transaction.from,
           to: transaction.to,
-          data: transaction.data || transaction.input,
+          data: transaction.data,
           value: transaction.value || '0x0',
         }),
       { tag: tag + ' estimateGas' },
@@ -1016,7 +1071,7 @@ const finalizeEvmTransactionFields = async (transaction: any, tag: string): Prom
     transaction.gasLimit = '0x' + (buffered > 10_000_000n ? 10_000_000n : buffered).toString(16);
   }
   if (!transaction.maxFeePerGas && !transaction.maxPriorityFeePerGas && !transaction.gasPrice) {
-    Object.assign(transaction, await walletChosenFees(transaction.chainId, tag));
+    Object.assign(transaction, await walletChosenFees(transaction.chainId, tag, transaction.type));
   }
 };
 
@@ -1124,7 +1179,8 @@ const handleTransfer = async (
     assertProviderMatchesCaip(params[0]?.caip, await web3ProviderStorage.getWeb3Provider());
 
     // Sign using vault SDK directly
-    const signedTx = await signTransaction(response.unsignedTx, KEEPKEY_WALLET, requestInfo.id);
+    const fields = evmSigningFields(normalizeEvmRequest(response.unsignedTx, ADDRESS, chainId));
+    const signedTx = await signTransaction(fields, getAddressNListForAddress(ADDRESS), requestInfo.id);
     console.log(tag, 'signedTx:', signedTx);
 
     // Update storage with signed transaction
@@ -1162,6 +1218,7 @@ export const handleEthereumRequest = async (
   ADDRESS: string,
   KEEPKEY_WALLET: any,
   requireApproval: (networkId: string, requestInfo: any, chain: any, method: string, params: any) => Promise<any>,
+  getActiveAddress = () => ADDRESS,
 ): Promise<any> => {
   const tag = ' | handleEthereumRequest | ';
   console.log(tag, 'method: ', method);
@@ -1260,7 +1317,15 @@ export const handleEthereumRequest = async (
     case 'eth_signTypedData':
     case 'eth_signTypedData_v3':
     case 'eth_signTypedData_v4':
-      return await handleSigningMethods(method, params, requestInfo, ADDRESS, KEEPKEY_WALLET, requireApproval);
+      return await handleSigningMethods(
+        method,
+        params,
+        requestInfo,
+        ADDRESS,
+        KEEPKEY_WALLET,
+        requireApproval,
+        getActiveAddress,
+      );
 
     case 'transfer':
       return await handleTransfer(params, requestInfo, ADDRESS, KEEPKEY_WALLET, requireApproval);
@@ -1298,30 +1363,11 @@ const processApprovedEvent = async (method: string, params: any, KEEPKEY_WALLET:
       case 'eth_sign':
         result = await signMessage(params[1], KEEPKEY_WALLET, params[0], id);
         break;
-      case 'eth_sendTransaction':
-        result = await sendTransaction(params, KEEPKEY_WALLET, ADDRESS, id);
-        break;
       case 'eth_signTypedData':
       case 'eth_signTypedData_v3':
       case 'eth_signTypedData_v4':
         result = await signTypedData(params, KEEPKEY_WALLET, ADDRESS, id);
         break;
-      case 'eth_signTransaction': {
-        // Mirror sendTransaction's pre-flight: pin chainId/from from the
-        // active provider/account, then apply any feeChoice the user picked
-        // in the side-panel fee-warning banner. Without this, `Use suggested`
-        // and `Custom…` are no-ops for eth_signTransaction (regression
-        // surfaced in PR #55 review).
-        const tx = params[0];
-        const currentProvider = await web3ProviderStorage.getWeb3Provider();
-        // Re-check: the provider can change while the approval card is open.
-        assertDappChainMatchesProvider(tx.chainId, currentProvider);
-        if (currentProvider?.chainId) tx.chainId = currentProvider.chainId;
-        tx.from = ADDRESS;
-        await applyFeeChoiceFromStorage(tx, id, ' | eth_signTransaction | ');
-        result = await signTransaction(tx, KEEPKEY_WALLET, id);
-        break;
-      }
       default:
         console.error(TAG, `Unsupported event type: ${method}`);
         throw createProviderRpcError(4200, `Method ${method} not supported`);
@@ -1372,133 +1418,27 @@ const signMessage = async (message: any, KEEPKEY_WALLET: any, ADDRESS: string, e
   }
 };
 
-const signTransaction = async (transaction: any, KEEPKEY_WALLET: any, eventId?: string) => {
+const signTransaction = async (
+  fields: ReturnType<typeof evmSigningFields>,
+  addressNList: number[],
+  eventId: string,
+  fingerprint?: string,
+) => {
   const tag = ' | signTransaction | ';
   try {
-    console.log(tag, '**** transaction: ', transaction);
-    if (!transaction.from) throw createProviderRpcError(4000, 'Invalid transaction: missing from');
-    if (!transaction.to) throw createProviderRpcError(4000, 'Invalid transaction: missing to');
-    if (!transaction.chainId) throw createProviderRpcError(4000, 'Invalid transaction: missing chainId');
-
-    // Each preflight RPC call is wrapped in withRpcFailover so a
-    // rate-limited URL doesn't break signing before broadcast can help.
-    // Calls are independent; nonce / gas / fee don't have to come from
-    // the same RPC — any working candidate is fine.
-
-    let nonce;
-    if (!transaction.nonce) {
-      // Use 'pending' so we count any in-mempool tx from this account.
-      // 'latest' would only see confirmed txs — re-attempting a swap while
-      // a prior attempt is still pending would reuse the same nonce, hit
-      // EIP-1559's replacement-underpriced rule (need +10% on both fees),
-      // and silently sit in mempool until evicted. That's exactly the
-      // "pending forever, eth_getTransactionByHash returns null" symptom.
-      nonce = await withRpcFailover(p => p.getTransactionCount(transaction.from, 'pending'), {
-        tag: tag + ' nonce',
-      });
-      transaction.nonce = '0x' + nonce.toString(16);
-    }
-
-    // JSON-RPC eth_sendTransaction params use `gas` (per spec); ethers and
-    // some legacy callers also send `gasLimit`. Honor either before falling
-    // through to estimation — re-estimating when the dApp already sized the
-    // call risks underprovisioning complex routes (e.g. Universal Router).
-    if (!transaction.gasLimit && transaction.gas) {
-      transaction.gasLimit = transaction.gas;
-    }
-
-    if (!transaction.gasLimit) {
-      console.log(tag, 'No gas limit provided, estimating...');
-      try {
-        console.log('estimateGasPayload: ', {
-          from: transaction.from,
-          to: transaction.to,
-          data: transaction.data,
-          value: transaction.value,
-        });
-
-        // Include value: payable calls that check msg.value revert when
-        // estimated with 0 and would fall through to the blind 400k limit.
-        let estimatedGas: any = await withRpcFailover(
-          p =>
-            p.estimateGas({
-              from: transaction.from,
-              to: transaction.to,
-              data: transaction.data,
-              value: transaction.value,
-            }),
-          { tag: tag + ' estimateGas' },
-        );
-
-        console.log(tag, 'Estimated gas:', estimatedGas.toString());
-
-        // Always add 20% buffer to prevent out of gas errors
-        const gasBuffer = BigInt(estimatedGas) / BigInt(5); // 20% buffer
-        estimatedGas = BigInt(estimatedGas) + gasBuffer;
-        console.log(tag, `Added 20% buffer: ${estimatedGas.toString()}`);
-
-        // Ensure minimum gas limit of 21,000 (simple transfer)
-        const MIN_GAS = BigInt(21000);
-        if (estimatedGas < MIN_GAS) {
-          console.warn(tag, `Estimated gas too low (${estimatedGas.toString()}). Using minimum of ${MIN_GAS}.`);
-          estimatedGas = MIN_GAS;
-        }
-
-        // Cap at 10 million gas (most reasonable transactions should be under this)
-        const MAX_GAS = BigInt(10000000);
-        if (estimatedGas > MAX_GAS) {
-          console.warn(tag, `Estimated gas exceeds max limit (${estimatedGas.toString()}). Capping at ${MAX_GAS}.`);
-          estimatedGas = MAX_GAS;
-        }
-
-        transaction.gasLimit = '0x' + estimatedGas.toString(16); // Convert to hex
-        console.log(tag, `Final gas limit: ${estimatedGas.toString()}`);
-      } catch (e) {
-        console.error(tag, 'Gas estimation failed:', e);
-        // A revert is the chain saying this call fails: signing it with a
-        // blind 400k limit would only burn gas. Refuse with the reason.
-        if (isRevertError(e)) throw createProviderRpcError(4000, revertMessage(e), undefined, 'reverted');
-        // Use a reasonable fallback for complex transactions (with 20% buffer already included)
-        const fallbackGas = BigInt(400000); // 400k should handle most complex swaps
-        console.warn(tag, `Using fallback gas limit: ${fallbackGas.toString()}`);
-        transaction.gasLimit = '0x' + fallbackGas.toString(16);
-      }
-    }
-
-    const input: any = {
-      from: transaction.from,
-      addressNList: getAddressNListForAddress(transaction.from),
-      data: transaction.data || '0x',
-      nonce: transaction.nonce,
-      gasLimit: transaction.gasLimit,
-      gas: transaction.gasLimit,
-      value: transaction.value || '0x0',
-      to: transaction.to,
-      chainId: transaction.chainId,
-    };
-
-    // Set fee data
-    if (transaction.maxFeePerGas && transaction.maxPriorityFeePerGas) {
-      input.maxFeePerGas = transaction.maxFeePerGas;
-      input.maxPriorityFeePerGas = transaction.maxPriorityFeePerGas;
-    } else if (transaction.gasPrice) {
-      input.gasPrice = transaction.gasPrice;
-    } else {
-      // dApp gave no fee fields — wallet picks, with floors applied.
-      Object.assign(input, await walletChosenFees(transaction.chainId, tag));
-    }
-
-    console.log(`${tag} Final input: `, input);
-    const sdk = wallet.getSdk();
+    const input = { ...fields, addressNList, gasLimit: fields.gas };
     const output = await wallet.signViaVault('/eth/sign-transaction', input);
-    if (eventId) {
-      const event = await requestStorage.getEventById(eventId);
-      const clearSignVerification = assertMatchingClearSignReport(event?.clearSignReport, output?.clearSignReport);
-      await requestStorage.updateEventById(eventId, {
-        clearSignVerification,
-        ...(output?.clearSignReport ? { clearSignReport: output.clearSignReport } : {}),
-      });
+    if (
+      fingerprint !== undefined &&
+      (!fingerprint || output?.clearSignReport?.transactionFingerprint !== fingerprint)
+    ) {
+      throw Error('Missing or changed ClearSign fingerprint after signing');
     }
+    verifySignedEvmTransaction(fields, output.serialized);
+    await requestStorage.updateEventById(eventId, {
+      clearSignVerification: fingerprint ? 'verified' : 'unverified',
+      ...(output?.clearSignReport ? { clearSignReport: output.clearSignReport } : {}),
+    });
     console.log(`${tag} Transaction output: `, output);
 
     // Decode-friendly handoff log. Paste `serialized` into any EVM tx
@@ -1945,64 +1885,12 @@ const broadcastTransaction = async (signedTx: string, expectedFrom?: string) => 
   );
 };
 
-/**
- * Apply the user's fee-warning choice if the side-panel banner attached one
- * to the approval event. 'dapp' = no override; 'suggested' = use the wallet's
- * bumped values; 'custom' = use the user-typed values. Reading from storage
- * (not param plumbing) so the side-panel UI can mutate the choice
- * asynchronously without changing handler signatures.
- */
-type EvmTxRequest = {
-  maxFeePerGas?: string;
-  maxPriorityFeePerGas?: string;
-  [key: string]: unknown;
-};
-
-const applyFeeChoiceFromStorage = async (transaction: EvmTxRequest, id: string, tag: string) => {
-  try {
-    const storedEvent = await requestStorage.getEventById(id);
-    const feeChoice: FeeChoice | undefined = storedEvent?.feeChoice;
-    if (feeChoice && feeChoice.source !== 'dapp' && storedEvent?.feeWarning) {
-      const w = storedEvent.feeWarning as FeeWarning;
-      if (feeChoice.source === 'suggested') {
-        transaction.maxFeePerGas = w.suggestedMaxFeePerGas;
-        transaction.maxPriorityFeePerGas = w.suggestedMaxPriorityFeePerGas;
-      } else if (feeChoice.source === 'custom') {
-        if (feeChoice.customMaxFeePerGas) transaction.maxFeePerGas = feeChoice.customMaxFeePerGas;
-        if (feeChoice.customMaxPriorityFeePerGas)
-          transaction.maxPriorityFeePerGas = feeChoice.customMaxPriorityFeePerGas;
-      }
-      console.log(
-        tag,
-        `fee override applied (${feeChoice.source}): maxFee=${transaction.maxFeePerGas} priority=${transaction.maxPriorityFeePerGas}`,
-      );
-    }
-  } catch (e) {
-    console.warn(tag, 'failed to read feeChoice from storage:', e);
-  }
-};
-
-const sendTransaction = async (params: any, KEEPKEY_WALLET: any, ADDRESS: string, id: string) => {
+const sendApprovedTransaction = async (signedTx: string, from: string, id: string, currentProvider: any) => {
   const tag = ' | sendTransaction | ';
   try {
-    console.log(tag, 'User accepted the request');
-    console.log(tag, 'transaction:', params);
-    const transaction = params[0];
-    const currentProvider = await web3ProviderStorage.getWeb3Provider();
-    if (!currentProvider) throw createProviderRpcError(4900, 'Provider not properly configured');
-    // Re-check: the provider can change while the approval card is open.
-    assertDappChainMatchesProvider(transaction.chainId, currentProvider);
-    const chainId = currentProvider.chainId;
-
-    transaction.chainId = chainId;
-    transaction.from = ADDRESS;
-
-    await applyFeeChoiceFromStorage(transaction, id, tag);
-
-    const signedTx = await signTransaction(transaction, KEEPKEY_WALLET, id);
     console.log(tag, 'signedTx:', signedTx);
 
-    const txHash = await broadcastTransaction(signedTx, transaction.from);
+    const txHash = await broadcastTransaction(signedTx, from);
     console.log(tag, 'txHash:', txHash);
 
     const response = await requestStorage.getEventById(id);

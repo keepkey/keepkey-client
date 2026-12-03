@@ -10,7 +10,7 @@ import NonceInfoRow from './NonceInfoRow';
 import ClearSignReportCard from '../ClearSignReportCard';
 import SiweCard from './SiweCard';
 import { tokens, fonts } from '../../styles/tokens';
-import { Surface } from '../ui';
+import { KvRow, Surface } from '../ui';
 
 // Underline tabs in the v2 micro-label style: mono, uppercase, the active tab
 // in full text colour over a 1px rule. No blue, no gold — gold is Approve's.
@@ -57,6 +57,9 @@ export function EvmTransaction({ transaction, reloadEvents, handleResponse }: an
           ? 'Pick a fee strategy in the warning above'
           : undefined;
 
+  const tx = transaction?.unsignedTx;
+  const finalizedFees =
+    (transaction.type === 'eth_signTransaction' || transaction.type === 'eth_sendTransaction') && tx;
   const isMessage =
     transaction.type === 'personal_sign' ||
     transaction.type === 'eth_sign' ||
@@ -118,6 +121,21 @@ export function EvmTransaction({ transaction, reloadEvents, handleResponse }: an
                     <Text fontSize="12.5px" color={tokens.dim} textAlign="center" padding="16px 0">
                       No fees. This only saves the RPC configuration locally.
                     </Text>
+                  ) : finalizedFees ? (
+                    <Box>
+                      {Object.entries({
+                        'Gas limit': tx.gasLimit,
+                        'Gas price (wei)': tx.gasPrice,
+                        'Max fee per gas (wei)': tx.maxFeePerGas,
+                        'Priority fee per gas (wei)': tx.maxPriorityFeePerGas,
+                      })
+                        .filter(([, value]) => value != null)
+                        .map(([label, value]) => (
+                          <KvRow key={label} label={label}>
+                            {BigInt(String(value)).toString()}
+                          </KvRow>
+                        ))}
+                    </Box>
                   ) : (
                     <RequestFeeCard transaction={transaction} />
                   )}
@@ -158,7 +176,7 @@ export function EvmTransaction({ transaction, reloadEvents, handleResponse }: an
             onClick={() => handleResponse('accept')}
             isDisabled={approveBlocked}
             title={blockReason}>
-            Approve
+            {feeWarning && feeChoice && feeChoice.source !== 'dapp' ? 'Review updated fees' : 'Approve'}
           </Button>
         </Grid>
       </Box>

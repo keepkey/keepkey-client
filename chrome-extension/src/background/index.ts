@@ -1255,7 +1255,7 @@ initMcpBridge({
       scriptSource: 'MCP Agent Bridge',
       requestTime: new Date().toISOString(),
     };
-    return handleWalletRequest(requestInfo, chain, method, params, null, ADDRESS);
+    return handleWalletRequest(requestInfo, chain, method, params, null, () => ADDRESS);
   },
 });
 
@@ -1315,7 +1315,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
           if (method) {
             try {
               // KEEPKEY_WALLET and ADDRESS are passed for backward compat with handler signatures
-              const result = await handleWalletRequest(requestInfo, chain, method, params, null, ADDRESS);
+              const result = await handleWalletRequest(requestInfo, chain, method, params, null, () => ADDRESS);
 
               // [HANDOFF] log: emit params + result on a single line per call so a
               // dApp-flow audit can be reconstructed by `grep '[HANDOFF]'` in the

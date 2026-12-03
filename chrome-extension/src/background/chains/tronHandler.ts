@@ -1,3 +1,4 @@
+import { decodeTronTransaction } from './tronTransaction';
 import { readFromVault, VAULT_LOCKED_MESSAGE } from '../vaultDeviceAccess';
 import { SIGNING_TIMEOUT_MS } from '../../signingTimeouts';
 import { requestStorage, assetContextStorage } from '@extension/storage';
@@ -509,152 +510,6 @@ async function tronSignTypedHashViaRest(
   return { address: result.address, signature: result.signature };
 }
 
-/**
- * Convert a Tron hex address (e.g. `41xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`)
- * to its base58 form (T...). Uses SHA-256 double-hash for the checksum,
- * via WebCrypto (available in service workers).
- *
- * Only used from the tron_sign path when the tx was built without
- * `visible: true` and comes through with hex addresses — we normalise to
- * base58 for the approval UI and vault signing hint.
- */
-async function hexAddressToBase58(hexAddr: string): Promise<string> {
-  const hex = hexAddr.toLowerCase().replace(/^0x/, '');
-  if (hex.length !== 42 || !hex.startsWith('41')) {
-    throw new Error(`Invalid Tron hex address: ${hexAddr}`);
-  }
-  const payload = Uint8Array.from(hex.match(/.{2}/g)!.map(b => parseInt(b, 16)));
-  const h1 = new Uint8Array(await crypto.subtle.digest('SHA-256', payload));
-  const h2 = new Uint8Array(await crypto.subtle.digest('SHA-256', h1));
-  const checksum = h2.slice(0, 4);
-  const full = new Uint8Array(payload.length + 4);
-  full.set(payload, 0);
-  full.set(checksum, payload.length);
-
-  const ALPHA = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  const digits: number[] = [0];
-  for (const byte of full) {
-    let carry = byte;
-    for (let j = 0; j < digits.length; j++) {
-      carry += digits[j] << 8;
-      digits[j] = carry % 58;
-      carry = (carry / 58) | 0;
-    }
-    while (carry > 0) {
-      digits.push(carry % 58);
-      carry = (carry / 58) | 0;
-    }
-  }
-  // Leading zero bytes → leading '1's.
-  let out = '';
-  for (const b of full) {
-    if (b !== 0) break;
-    out += '1';
-  }
-  for (let i = digits.length - 1; i >= 0; i--) out += ALPHA[digits[i]];
-  return out;
-}
-
-interface DecodedTronTx {
-  kind: 'trx-transfer' | 'trc20-transfer' | 'contract-call';
-  ownerAddress: string; // base58
-  toAddress: string; // base58 — recipient for transfers, contract address for generic calls
-  // Raw base-units as a DECIMAL STRING so 18-decimal TRC-20 amounts
-  // survive the trip to the vault. Going through Number would truncate
-  // at ~2^53 base units (9e15 — fine for 6-decimal TRX/USDT, broken
-  // for 18-decimal tokens).
-  amountRaw: string;
-  displayAmount: string; // human-readable
-  contractAddress?: string; // base58, non-native
-  functionSelector?: string; // hex, contract-call only
-}
-
-/**
- * Decode the first contract from a tronweb-built transaction into the
- * fields we need for approval UX and the vault signing hint.
- *
- * Supports:
- *   - TransferContract (native TRX)
- *   - TriggerSmartContract with `transfer(address,uint256)` (TRC20)
- *
- * Throws on any other contract type so dApps fail fast with a clear
- * message instead of the device rejecting an un-parseable tx.
- */
-async function decodeTronTx(tx: any): Promise<DecodedTronTx> {
-  const contract = tx?.raw_data?.contract?.[0];
-  if (!contract) throw createProviderRpcError(4000, 'Transaction has no contract');
-
-  const value = contract.parameter?.value;
-  if (!value) throw createProviderRpcError(4000, 'Contract has no parameter value');
-
-  const visible = tx.visible === true;
-  const normalizeAddr = async (addr: string): Promise<string> => {
-    if (!addr) throw createProviderRpcError(4000, 'Missing address');
-    if (addr.startsWith('T') && addr.length === 34) return addr;
-    if (visible) return addr;
-    return hexAddressToBase58(addr);
-  };
-
-  if (contract.type === 'TransferContract') {
-    const v = value as { amount: number; owner_address: string; to_address: string };
-    return {
-      kind: 'trx-transfer',
-      ownerAddress: await normalizeAddr(v.owner_address),
-      toAddress: await normalizeAddr(v.to_address),
-      amountRaw: String(v.amount),
-      displayAmount: String(v.amount / 1_000_000),
-    };
-  }
-
-  if (contract.type === 'TriggerSmartContract') {
-    const v = value as { contract_address: string; owner_address: string; data: string; call_value?: number };
-    const data = String(v.data || '')
-      .toLowerCase()
-      .replace(/^0x/, '');
-    const selector = data.slice(0, 8);
-    const contractAddress = await normalizeAddr(v.contract_address);
-    const ownerAddress = await normalizeAddr(v.owner_address);
-
-    // transfer(address,uint256) — the canonical TRC20 transfer path.
-    // Decode to show the real recipient + token amount in the approval
-    // UI; this is by far the most common smart-contract call on Tron.
-    if (selector === 'a9059cbb' && data.length >= 8 + 64 * 2) {
-      const recipientHex = data.slice(8 + 24, 8 + 64);
-      const amountHex = data.slice(8 + 64, 8 + 64 * 2);
-      const amount = BigInt('0x' + amountHex);
-      // Tron hex addresses are prefixed with 0x41. ABI `address` pads to
-      // 20 bytes (no prefix), so re-prepend before base58-encoding.
-      const recipientBase58 = await hexAddressToBase58('41' + recipientHex);
-      return {
-        kind: 'trc20-transfer',
-        ownerAddress,
-        toAddress: recipientBase58,
-        amountRaw: amount.toString(),
-        displayAmount: amount.toString(),
-        contractAddress,
-      };
-    }
-
-    // Generic contract call (swaps, stake, approve, etc.). The firmware
-    // parses the raw_data itself and signs based on what it finds; our
-    // hints here are purely for the side-panel approval UI. Route
-    // `call_value` (TRX attached to the call) to amountRaw so swaps
-    // that spend native TRX display the right outgoing amount.
-    const callValue = typeof v.call_value === 'number' ? v.call_value : 0;
-    return {
-      kind: 'contract-call',
-      ownerAddress,
-      toAddress: contractAddress,
-      amountRaw: String(callValue),
-      displayAmount: String(callValue / 1_000_000),
-      contractAddress,
-      functionSelector: selector,
-    };
-  }
-
-  throw createProviderRpcError(4200, `Tron contract type "${contract.type}" is not supported by KeepKey yet.`);
-}
-
 /** Broadcast a signed Tron tx via TronGrid. Returns the txid. */
 async function broadcastTron(signedTx: any): Promise<string> {
   let resp: Response;
@@ -710,7 +565,7 @@ export const handleTronRequest = async (
 
     // dApp flow (window.tronWeb.trx.sign). Payload: params[0] is a full
     // transaction built by tronweb — { txID, raw_data, raw_data_hex, ... }.
-    // We parse the first contract to extract display hints (to_address,
+    // We decode the single signed contract to extract display hints (to_address,
     // amount) the vault / firmware need, run the approval loop, then
     // return the signed tx for the dApp to broadcast itself.
     case 'tron_sign':
@@ -720,10 +575,11 @@ export const handleTronRequest = async (
         throw createProviderRpcError(4000, 'tron_sign expects a built transaction with raw_data_hex');
       }
 
-      const decoded = await decodeTronTx(tx);
+      const decoded = decodeTronTransaction(tx);
+      const reviewedTx = structuredClone(tx);
       const sender = await getTronAddress(true);
 
-      if (decoded.ownerAddress && decoded.ownerAddress !== sender) {
+      if (decoded.ownerAddress !== sender) {
         // dApps occasionally hard-code an owner address from a cached
         // session; surface the mismatch so the dApp can recover rather
         // than letting the device reject it silently.
@@ -746,7 +602,7 @@ export const handleTronRequest = async (
       // alone — default to 0 so the UI shows raw base units, which is
       // at least correct, not misleading. Contract-call rows attach
       // call_value (TRX, 6 decimals). Callers that want prettier
-      // token display should teach decodeTronTx to look up decimals
+      // token display should teach decodeTronTransaction to look up decimals
       // from assetData or an on-chain call — not a fix for this PR.
       const decimals = decoded.kind === 'trc20-transfer' ? 0 : 6;
       // For TRC-20 events, scope the caip to the specific token
@@ -768,7 +624,7 @@ export const handleTronRequest = async (
           : TRON_CAIP;
       const event = buildEvent(requestInfo, 'transfer', params, {
         caip: eventCaip,
-        from: sender,
+        from: decoded.ownerAddress,
         to: decoded.toAddress,
         amount: decoded.displayAmount,
         // String, not number — preserves precision for 18-decimal TRC-20.
@@ -777,8 +633,8 @@ export const handleTronRequest = async (
         kind: decoded.kind, // 'trx-transfer' | 'trc20-transfer' | 'contract-call' for downstream branches
         contractAddress: decoded.contractAddress,
         functionSelector: decoded.functionSelector,
-        tronGridTx: tx,
-        rawDataHex: tx.raw_data_hex,
+        tronGridTx: reviewedTx,
+        rawDataHex: decoded.rawDataHex,
         // Shape the "other" approval UI reads. `amount` stays as a raw
         // base-units decimal string — formatAmount in the UI does the
         // BigInt-safe division by `decimals`.
@@ -810,13 +666,13 @@ export const handleTronRequest = async (
         throw createProviderRpcError(4001, 'User denied transaction');
       }
 
-      const signatureHex = await signTronViaRest(tx.raw_data_hex, decoded.toAddress, decoded.amountRaw);
+      const signatureHex = await signTronViaRest(decoded.rawDataHex, decoded.toAddress, decoded.amountRaw);
 
       // Preserve any existing `signature` array from the dApp (multi-sig
       // case) and append ours; most dApps pass in an unsigned tx so this
       // ends up [ours].
-      const existing: string[] = Array.isArray(tx.signature) ? tx.signature : [];
-      const signedTx = { ...tx, signature: [...existing, signatureHex] };
+      const existing: string[] = Array.isArray(reviewedTx.signature) ? reviewedTx.signature : [];
+      const signedTx = { ...reviewedTx, txID: decoded.txID, signature: [...existing, signatureHex] };
 
       // Persist signedTx on the event for debugging/history. Broadcast is
       // the dApp's job — they'll call tronWeb.trx.sendRawTransaction next.
@@ -1093,6 +949,17 @@ export const handleTronRequest = async (
         signHintAmountRaw = String(sunAmount);
       }
 
+      const decoded = decodeTronTransaction(unsignedGrid);
+      if (
+        decoded.kind !== (trc20Contract ? 'trc20-transfer' : 'trx-transfer') ||
+        decoded.ownerAddress !== sender ||
+        decoded.toAddress !== signHintTo ||
+        decoded.amountRaw !== signHintAmountRaw ||
+        (decoded.contractAddress ?? null) !== trc20Contract
+      ) {
+        throw createProviderRpcError(4000, 'TronGrid transaction differs from the requested transfer');
+      }
+
       // Persist the full TronGrid response on the event. Use
       // type='transfer' for both native and TRC-20: the approval UI's
       // RequestMethodCard renders "Unknown Method" for anything it
@@ -1143,7 +1010,7 @@ export const handleTronRequest = async (
         throw createProviderRpcError(4001, 'User denied transaction');
       }
 
-      const signatureHex = await signTronViaRest(unsignedGrid.raw_data_hex, signHintTo, signHintAmountRaw);
+      const signatureHex = await signTronViaRest(decoded.rawDataHex, decoded.toAddress, decoded.amountRaw);
 
       // Tron broadcasttransaction wants the TronGrid response enriched with a
       // `signature` array (hex strings, one per input). Single-sig for both
