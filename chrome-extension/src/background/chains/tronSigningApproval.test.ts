@@ -1,7 +1,4 @@
-import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
-import { ChakraProvider } from '@chakra-ui/react';
-import RequestDetailsCard from '../../../../pages/side-panel/src/approval/other/RequestDetailsCard';
+import { renderRequestDetails } from '../../../../pages/side-panel/src/approval/other/RequestDetailsCard.render';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleTronRequest, resetTronState } from './tronHandler';
 import { decodeTronTransaction } from './tronTransaction';
@@ -59,13 +56,7 @@ describe.each(['tron_sign', 'signTransaction'])('%s approval', method => {
       to_address: card.payment.destination,
       amount: card.payment.amount,
     });
-    const html = renderToStaticMarkup(
-      createElement(
-        ChakraProvider,
-        {},
-        createElement(RequestDetailsCard, { transaction: mocks.addEvent.mock.calls[0][0] }),
-      ),
-    );
+    const html = renderRequestDetails(mocks.addEvent.mock.calls[0][0]);
     expect(html).toContain(address);
     expect(html).toContain(destination);
     expect(html).toContain('0.000123');
