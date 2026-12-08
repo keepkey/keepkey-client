@@ -10,7 +10,7 @@ import { WarningIcon } from '@chakra-ui/icons';
 import AwaitingApproval from './AwaitingApproval';
 import TxidPage from './TxidPage';
 import sendSoundFile from '../assets/sounds/send.mp3';
-import { initialApprovalView } from '@extension/shared';
+import { discardApprovalEvent, initialApprovalView } from '@extension/shared';
 
 // Function to request asset context from background script
 const requestAssetContext = () => {
@@ -283,7 +283,23 @@ const Transaction = ({
     }
   };
 
-  const handleCancel = () => {
+  const discard = async () => {
+    try {
+      await discardApprovalEvent({ ...event, txHash: txHash ?? event.txHash }, requestStorage, approvalStorage);
+    } catch (error) {
+      console.error('Error discarding event:', error);
+    }
+  };
+
+  // Closing a finished card is not a reason to restart the extension.
+  const handleDismissError = async () => {
+    await discard();
+    onDismiss();
+  };
+
+  // Cancel while signing still restarts it; the event must be gone first.
+  const handleCancel = async () => {
+    await discard();
     cancelRequest();
     setAwaitingDeviceApproval(false);
     setTransactionInProgress(false);
@@ -366,7 +382,7 @@ const Transaction = ({
             <h3 style={{ fontSize: '18px', fontWeight: 'bold', marginBottom: '12px' }}>{heading}</h3>
             <p style={{ marginBottom: '20px' }}>{body}</p>
             <Flex gap={2}>
-              <Button variant="keycapSecondary" onClick={handleCancel}>
+              <Button variant="keycapSecondary" onClick={handleDismissError}>
                 {buttonLabel}
               </Button>
             </Flex>
