@@ -234,6 +234,7 @@ const Transaction = ({
           case 'dogecoin':
           case 'litecoin':
           case 'dash':
+          case 'zcash':
             setTransactionType('utxo');
             break;
           case 'cosmos':
@@ -255,6 +256,10 @@ const Transaction = ({
             setTransactionType('other');
             break;
           case 'hive':
+            setTransactionType('other');
+            break;
+          case 'monero':
+          case 'zcash-shielded':
             setTransactionType('other');
             break;
           default:

@@ -3,7 +3,7 @@
 */
 
 import type { JsonRpcProvider } from 'ethers';
-import { Contract, parseEther, Transaction } from 'ethers';
+import { Contract, Interface, parseEther, parseUnits, Transaction } from 'ethers';
 import type { ProviderRpcError } from '../utils';
 import { reportActivityToVault } from '../activityReport';
 import { createProviderRpcError } from '../utils';
@@ -1111,6 +1111,28 @@ const handleTransfer = async (
     data: '0x',
   };
 
+  // Token send: transfer(recipient, units) on the contract, in the token's own on-chain decimals.
+  const contract: string | undefined = /\/(?:erc20|bep20):(0x[0-9a-fA-F]{40})$/.exec(params[0]?.caip)?.[1];
+  let tokenSend: { amount: string; symbol: string; to: string; contract: string } | undefined;
+  if (contract) {
+    const [symbol, decimals] = await withRpcFailover(
+      p => {
+        const token = new Contract(contract, ERC20_META_ABI, p);
+        return Promise.all([token.symbol().catch(() => 'tokens'), token.decimals()]);
+      },
+      { tag: tag + ' transfer.tokenMeta' },
+    );
+    const amount = String(params[0].amount?.amount || params[0].amount);
+    const to = unsignedTx.to;
+    unsignedTx.data = new Interface(['function transfer(address,uint256)']).encodeFunctionData('transfer', [
+      to,
+      parseUnits(amount, Number(decimals)),
+    ]);
+    unsignedTx.to = contract;
+    unsignedTx.value = '0x0';
+    tokenSend = { amount, symbol: String(symbol), to, contract };
+  }
+
   // Each read fails over independently — see signTransaction for the
   // same pattern. 'pending' nonce so an in-flight tx from this account
   // doesn't get reused.
@@ -1120,13 +1142,16 @@ const handleTransfer = async (
   unsignedTx.nonce = '0x' + nonce.toString(16);
   try {
     let estimatedGas = await withRpcFailover(
-      p => p.estimateGas({ from: ADDRESS, to: unsignedTx.to, value: unsignedTx.value }),
+      p => p.estimateGas({ from: ADDRESS, to: unsignedTx.to, value: unsignedTx.value, data: unsignedTx.data }),
       { tag: tag + ' transfer.estimateGas' },
     );
     const gasBuffer = BigInt(estimatedGas) / BigInt(5);
     estimatedGas = BigInt(estimatedGas) + gasBuffer;
     unsignedTx.gasLimit = '0x' + estimatedGas.toString(16);
   } catch (e) {
+    if (tokenSend) {
+      throw createProviderRpcError(4000, 'This token transfer would fail (check the balance). Nothing was signed.');
+    }
     unsignedTx.gasLimit = '0x' + BigInt(21000).toString(16);
   }
   Object.assign(unsignedTx, await walletChosenFees(chainId, tag + ' transfer'));
@@ -1150,6 +1175,7 @@ const handleTransfer = async (
     chain: 'ethereum', //TODO I dont like this
     requestInfo,
     unsignedTx,
+    tokenSend,
     type: 'transfer',
     request: params,
     status: 'request',

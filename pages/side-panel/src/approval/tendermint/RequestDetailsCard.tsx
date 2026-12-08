@@ -96,13 +96,13 @@ export default function RequestDetailsCard({ transaction }: any) {
                 <Td>
                   <Badge>From Address:</Badge>
                 </Td>
-                <Td>{message.from_address || 'N/A'}</Td>
+                <Td>{message.from_address || message.signer || message.delegator_address || 'N/A'}</Td>
               </Tr>
               <Tr>
                 <Td>
                   <Badge>To Address:</Badge>
                 </Td>
-                <Td>{message.to_address || 'N/A'}</Td>
+                <Td>{message.to_address || message.validator_address || 'N/A'}</Td>
               </Tr>
               <Tr>
                 <Td>
@@ -120,7 +120,7 @@ export default function RequestDetailsCard({ transaction }: any) {
                 <Td>
                   <Badge>Memo:</Badge>
                 </Td>
-                <Td>{memo || 'None'}</Td>
+                <Td>{memo || message.memo || 'None'}</Td>
               </Tr>
             </Tbody>
           </Table>

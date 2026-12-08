@@ -45,6 +45,8 @@ export const shortListSymbolToCaip: Record<string, string> = {
   TON: 'ton:-239/slip44:607',
   TRX: 'tron:27Lqcw/slip44:195',
   HIVE: 'hive:beeab0de/slip44:1275',
+  ZEC: 'bip122:00040fe8ec8471911baa1db1266ea15d/slip44:133',
+  XMR: 'monero:418015bb9ae982a1975da7d79277c270/slip44:128',
 };
 
 export const shortListNameToCaip: Record<string, string> = {
@@ -56,6 +58,7 @@ export const shortListNameToCaip: Record<string, string> = {
   bitcoincash: 'bip122:000000000000000000651ef99cb9fcbe/slip44:145',
   litecoin: 'bip122:12a765e31ffd4059bada1e25190f6e98/slip44:2',
   dash: 'bip122:000007d91d1254d60e2dd1ae58038307/slip44:5',
+  zcash: 'bip122:00040fe8ec8471911baa1db1266ea15d/slip44:133',
   dogecoin: 'bip122:00000000001a91e3dace36e2be3bf030/slip44:3',
   thorchain: 'cosmos:thorchain-mainnet-v1/slip44:931',
   mayachain: 'cosmos:mayachain-mainnet-v1/slip44:931',
@@ -224,6 +227,18 @@ export function getDefaultPaths(): PathConfig[] {
       addressNList: [H + 44, H + 3, H + 0],
       addressNListMaster: [H + 44, H + 3, H + 0, 0, 0],
       networks: ['bip122:00000000001a91e3dace36e2be3bf030'],
+      curve: 'secp256k1',
+      showDisplay: false,
+    },
+    {
+      note: 'Zcash Default path',
+      type: 'xpub',
+      script_type: 'p2pkh',
+      // Desktop's pubkey batch has no coin type 133 mapping yet: name the firmware coin explicitly.
+      symbol: 'Zcash',
+      addressNList: [H + 44, H + 133, H + 0],
+      addressNListMaster: [H + 44, H + 133, H + 0, 0, 0],
+      networks: ['bip122:00040fe8ec8471911baa1db1266ea15d'],
       curve: 'secp256k1',
       showDisplay: false,
     },

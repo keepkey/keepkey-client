@@ -70,6 +70,12 @@ export function EvmTransaction({ transaction, reloadEvents, handleResponse }: an
     <Box>
       <Stack spacing="12px" paddingBottom="16px">
         <ProjectInfoCard transaction={transaction} />
+        {transaction.tokenSend && (
+          <Text fontSize="sm" wordBreak="break-all">
+            Send {transaction.tokenSend.amount} {transaction.tokenSend.symbol} to {transaction.tokenSend.to} (token{' '}
+            {transaction.tokenSend.contract})
+          </Text>
+        )}
 
         {transaction?.revertWarning && (
           <Surface padding="12px 14px" edge="bad" data-revert-warning>

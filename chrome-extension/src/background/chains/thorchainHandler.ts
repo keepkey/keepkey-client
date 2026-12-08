@@ -5,6 +5,7 @@ import * as wallet from '../wallet';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer, cosmosSignedSerialized } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleAminoPassthrough } from './aminoPassthrough';
 
 const TAG = ' | thorchainHandler | ';
 
@@ -34,7 +35,9 @@ export const handleThorchainRequest = async (
 
       // KeepKey Desktop builds the tx locally (keys, UTXOs, change, fee) before the
       // approval event exists, so the event always carries what will be signed.
-      const build = await buildViaDesktop(wallet.getSdk(), caip, params[0], 'THORChain');
+      // A bank token (TCY, RUJI, ...) keeps its own CAIP so Desktop builds that denom.
+      const asset = String(params[0]?.caip ?? '').includes('/denom:') ? params[0].caip : caip;
+      const build = await buildViaDesktop(wallet.getSdk(), asset, params[0], 'THORChain');
 
       const event = {
         id: requestInfo.id,
@@ -90,6 +93,6 @@ export const handleThorchainRequest = async (
       }
     }
     default:
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
+      return handleAminoPassthrough('thorchain', method, params, requestInfo, requireApproval);
   }
 };

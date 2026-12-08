@@ -49,11 +49,13 @@ export const NETWORK_DISPLAY_NAMES: Record<string, string> = {
   'bip122:00000000001a91e3dace36e2be3bf030': 'Dogecoin',
   'bip122:000007d91d1254d60e2dd1ae58038307': 'Dash',
   'bip122:12a765e31ffd4059bada1e25190f6e98': 'Litecoin',
+  'bip122:00040fe8ec8471911baa1db1266ea15d': 'Zcash',
   'cosmos:cosmoshub-4': 'Cosmos',
   'cosmos:thorchain-mainnet-v1': 'THORChain',
   'cosmos:mayachain-mainnet-v1': 'Maya',
   'cosmos:osmosis-1': 'Osmosis',
   'hive:beeab0de': 'Hive',
+  'monero:418015bb9ae982a1975da7d79277c270': 'Monero',
   'ripple:4109c6f2045fc7eff4cde8f9905d19c2': 'Ripple',
   'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp': 'Solana',
 };

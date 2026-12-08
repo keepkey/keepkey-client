@@ -27,6 +27,7 @@ import {
   HBD_CAIP,
   onHiveResolved,
 } from './chains/hiveHandler';
+import { getMoneroUiRows, getMoneroAddress, MONERO_NETWORK_ID } from './chains/moneroHandler';
 import { getCachedFirmwareVersion } from './firmware';
 
 const HIVE_NETWORK_ID = 'hive:beeab0de';
@@ -300,7 +301,7 @@ async function checkKeepKey() {
             }
           })
           .catch(e => console.warn(TAG, 'Device refresh failed:', (e as Error)?.message || e));
-      } else if (!wallet.isInitialized() && mayProbe) {
+      } else if (!wallet.isInitialized() && mayProbe && !wallet.wasPairingDeclined()) {
         // First-run case: init failed earlier (no device, no cache) — retry.
         lastDeviceProbeAt = now;
         ensureStarted();
@@ -1526,6 +1527,14 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
                   // rewards, delegation, RC). Display-only.
                   asset.hiveHoldings = hive.holdings;
                 }
+              } else if (asset.networkId === MONERO_NETWORK_ID) {
+                const monero = await getMoneroUiRows();
+                if (monero) {
+                  const address = monero.pubkey.address || (await getMoneroAddress().catch(() => ''));
+                  asset.pubkeys = [{ ...monero.pubkey, address, pubkey: address }];
+                  asset.address = address;
+                  if (!asset.balance) asset.balance = monero.balance.balance;
+                }
               } else if (asset.networkId) {
                 // An EVM address is identical on every EVM chain, so all
                 // ETH-derived accounts (0/1/2/...) are valid receive targets
@@ -1689,6 +1698,9 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
               // Hive is vault-sourced (not in wallet.getPubkeys()). Return the
               // synthetic row so Receive shows the Hive account address.
               chosen = buildHiveUiRows(await getHiveAccountInfo())?.pubkey ?? null;
+            } else if (ctx?.networkId === MONERO_NETWORK_ID) {
+              const address = await getMoneroAddress().catch(() => '');
+              chosen = address ? { networks: [MONERO_NETWORK_ID], address, pubkey: address, symbol: 'XMR' } : null;
             } else if (ctx?.networkId) {
               // EVM addresses are identical across all EVM chains, and accounts
               // 1+ are registered only under eip155:1 (no eip155:* wildcard). A
@@ -2211,6 +2223,9 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
               }
             }
 
+            // Monero is listed only while Desktop offers it.
+            if (!(await getMoneroUiRows())) assetMap.delete(MONERO_NETWORK_ID);
+
             sendResponse({ assets: Array.from(assetMap.values()) });
           } catch (error) {
             console.error('Error fetching assets:', error);
@@ -2235,7 +2250,8 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
           // Non-blocking: cached accessor, so a cold worker just omits Hive
           // this render and fills it on the next.
           const hive = buildHiveUiRows(getCachedHiveInfo());
-          const pubkeys = wallet.getPubkeys();
+          const monero = await getMoneroUiRows();
+          const pubkeys = [...wallet.getPubkeys(), ...(monero ? [monero.pubkey] : [])];
           sendResponse({ balances: hive ? [...pubkeys, hive.pubkey] : pubkeys });
           break;
         }
@@ -2251,8 +2267,11 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
           const hiveInject = hiveRows
             ? [hiveRows.balance, ...(parseFloat(hiveRows.hbdBalance.balance || '0') > 0 ? [hiveRows.hbdBalance] : [])]
             : [];
-          const withHive = (b: any[]) =>
-            hiveInject.length ? [...b.filter((x: any) => x.networkId !== HIVE_NETWORK_ID), ...hiveInject] : b;
+          const moneroRows = await getMoneroUiRows();
+          const withHive = (rows: any[]) => {
+            const b = moneroRows ? [...rows, moneroRows.balance] : rows;
+            return hiveInject.length ? [...b.filter((x: any) => x.networkId !== HIVE_NETWORK_ID), ...hiveInject] : b;
+          };
           try {
             await portfolioHydrated;
             // Drop a hydrated last-good cache that belongs to a different wallet
@@ -2305,10 +2324,13 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
                 ...(parseFloat(hiveRefreshedRows.hbdBalance.balance || '0') > 0 ? [hiveRefreshedRows.hbdBalance] : []),
               ]
             : [];
-          const mergeHive = (b: any[]) =>
-            hiveRefreshInject.length
+          const moneroRefreshed = await getMoneroUiRows();
+          const mergeHive = (rows: any[]) => {
+            const b = moneroRefreshed ? [...rows, moneroRefreshed.balance] : rows;
+            return hiveRefreshInject.length
               ? [...b.filter((x: any) => x.networkId !== HIVE_NETWORK_ID), ...hiveRefreshInject]
               : b;
+          };
           try {
             if (!wallet.isInitialized()) {
               sendResponse({ balances: mergeHive([]), error: 'Wallet not initialized' });
