@@ -6,6 +6,7 @@ import { utxoAccountFromPubkeyRow } from '../utxoDerive';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleUtxoPassthrough } from './utxoPassthrough';
 
 export const handleBitcoinCashRequest = async (
   method: string,
@@ -90,6 +91,6 @@ export const handleBitcoinCashRequest = async (
       }
     }
     default:
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
+      return handleUtxoPassthrough('bitcoincash', method, params, requestInfo, requireApproval);
   }
 };

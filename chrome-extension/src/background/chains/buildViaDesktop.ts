@@ -33,7 +33,8 @@ export type TxBuildSignRoute =
   | '/osmosis/sign-amino'
   | '/thorchain/sign-amino-transfer'
   | '/mayachain/sign-amino-transfer'
-  | '/xrp/sign-transaction';
+  | '/xrp/sign-transaction'
+  | '/solana/sign-transaction';
 
 export interface TxBuildSummary {
   to: string;
@@ -189,6 +190,7 @@ export async function buildViaDesktop(
   }
   const mismatch = rowBuildMismatch(request, build, chainName);
   if (mismatch) throw createProviderRpcError(4000, mismatch);
-  await assertAffordableDesktopBuild(caip.split('/')[0], build);
+  const denom = caip.split('/denom:')[1];
+  await assertAffordableDesktopBuild(caip.split('/')[0], build, denom);
   return build;
 }

@@ -1,3 +1,4 @@
+import { buildViaDesktop } from './buildViaDesktop';
 import { readFromVault, VAULT_LOCKED_MESSAGE } from '../vaultDeviceAccess';
 import { SIGNING_TIMEOUT_MS } from '../../signingTimeouts';
 import { requestStorage, accountsByNetworkStorage, assetContextStorage } from '@extension/storage';
@@ -18,7 +19,8 @@ const VAULT_URL = 'http://localhost:1646';
 const PIONEER_BROADCAST_URL = 'https://api.keepkey.info/api/v1/broadcast';
 // Keyless public endpoint only — broadcast goes through Pioneer; this list
 // now serves getLatestBlockhash reads. No API keys in source.
-const SOLANA_MAINNET_RPC_URLS = ['https://api.mainnet-beta.solana.com'];
+// api.mainnet-beta answers 403 to browser callers at times, so there is a second endpoint.
+const SOLANA_MAINNET_RPC_URLS = ['https://api.mainnet-beta.solana.com', 'https://solana-rpc.publicnode.com'];
 
 // Pick the cluster's RPC list from the active asset context. When the user
 // has Solana Devnet selected, sign/broadcast must hit devnet — otherwise a
@@ -166,22 +168,24 @@ function encodeCompactU16(n: number): number[] {
 }
 
 async function getLatestBlockhash(): Promise<string> {
-  const rpcUrl = await getSolanaRpcUrl();
-  let resp: Response;
-  try {
-    resp = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash' }),
-      signal: AbortSignal.timeout(10000),
-    });
-  } catch (e: any) {
-    throw createProviderRpcError(-32603, `Solana RPC blockhash fetch failed: ${e.message}`);
+  let reason = 'no endpoint answered';
+  for (const url of await getSolanaRpcUrls()) {
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash' }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      const blockhash = data?.result?.value?.blockhash;
+      if (blockhash) return blockhash;
+      reason = data?.error?.message || `HTTP ${resp.status}`;
+    } catch (e: any) {
+      reason = e.message;
+    }
   }
-  const data = await resp.json().catch(() => ({}));
-  const blockhash = data?.result?.value?.blockhash;
-  if (!blockhash) throw createProviderRpcError(-32603, 'Solana RPC returned no blockhash');
-  return blockhash;
+  throw createProviderRpcError(-32603, `Solana RPC returned no blockhash: ${reason}`);
 }
 
 /**
@@ -1010,8 +1014,9 @@ export const handleSolanaRequest = async (
 
       const amountFloat = parseFloat(amountSol);
       if (!Number.isFinite(amountFloat) || amountFloat <= 0) {
-        throw createProviderRpcError(4000, 'Invalid SOL amount');
+        throw createProviderRpcError(4000, 'Invalid amount');
       }
+      const isToken = String(payload.caip ?? '').includes('/token:');
       // 1 SOL = 1_000_000_000 lamports. Round to avoid FP leftovers.
       const lamports = BigInt(Math.round(amountFloat * 1e9));
       if (lamports <= 0n) throw createProviderRpcError(4000, 'Amount too small');
@@ -1020,9 +1025,15 @@ export const handleSolanaRequest = async (
       // match the signature. Both derive from acctIdx.
       const acctIdx = typeof payload.accountIndex === 'number' ? payload.accountIndex : 0;
       const sender = await getSolanaAddress(acctIdx, true);
-      const blockhash = await getLatestBlockhash();
-      const txBytes = buildSolanaTransferTx(sender, recipient, lamports, blockhash);
-      const txBase64 = toBase64(Array.from(txBytes));
+      // Tokens are built by KeepKey Desktop (mint decimals, recipient token account). The form's amount is
+      // sent as typed, including Max, which fills in the whole token balance.
+      const build = isToken
+        ? await buildViaDesktop(wallet.getSdk(), payload.caip, { ...payload, isMax: false }, 'Solana token')
+        : undefined;
+      const blockhash = build ? undefined : await getLatestBlockhash();
+      const txBase64: string = build
+        ? build.signBody.raw_tx
+        : toBase64(Array.from(buildSolanaTransferTx(sender, recipient, lamports, blockhash!)));
 
       const reportResult = await getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner: sender })
         .then(clearSignReport => ({ clearSignReport }))
@@ -1051,6 +1062,13 @@ export const handleSolanaRequest = async (
           blockhash,
           txBase64,
         },
+        // A token send is approved against the decode of the exact bytes Desktop built.
+        ...(build
+          ? {
+              summary: build.summary,
+              solanaTx: summarizeSolanaTx(Uint8Array.from(fromBase64(txBase64)), sender),
+            }
+          : {}),
         ...reportResult,
         type: 'transfer',
         request: params,

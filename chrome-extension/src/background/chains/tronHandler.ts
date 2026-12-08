@@ -93,6 +93,40 @@ async function getTronAddress(foreground = false): Promise<string> {
   return address;
 }
 
+/** m/44'/195'/account'/0/0 from an app (ShapeShift's hdwallet); 4000 for any other path. */
+function tronAccountPath(addressNList: unknown): number[] {
+  const H = 0x80000000;
+  const p = addressNList as number[];
+  if (
+    !Array.isArray(p) ||
+    p.length !== 5 ||
+    p[0] !== H + 44 ||
+    p[1] !== H + 195 ||
+    !Number.isInteger(p[2]) ||
+    p[2] < H ||
+    p[3] !== 0 ||
+    p[4] !== 0
+  ) {
+    throw createProviderRpcError(4000, "Tron needs an m/44'/195'/account'/0/0 addressNList");
+  }
+  return p;
+}
+
+/** Address of any Tron account: account 0 from the cache, others (or a show-on-device request) from Vault. */
+async function tronAddressAt(addressNList: number[], showDisplay = false): Promise<string> {
+  if (!showDisplay && addressNList.every((seg, i) => seg === TRON_ADDRESS_N[i])) return getTronAddress(true);
+  const result = await readFromVault(
+    wallet.getSdk(),
+    '/addresses/tron',
+    { address_n: addressNList, show_display: showDisplay },
+    true,
+  );
+  if (typeof result?.address !== 'string' || !result.address) {
+    throw createProviderRpcError(-32603, 'Vault returned invalid Tron address');
+  }
+  return result.address;
+}
+
 /** Build event object for the side-panel approval flow. */
 function buildEvent(requestInfo: any, method: string, params: any[], unsignedTx?: any) {
   if (!requestInfo.id) requestInfo.id = uuidv4();
@@ -326,6 +360,7 @@ async function signTronViaRest(
   rawDataHex: string,
   toAddress: string,
   amountRaw: string | number | bigint,
+  addressNList: number[] = TRON_ADDRESS_N,
 ): Promise<string> {
   const apiKey = getApiKey();
   let resp: Response;
@@ -337,7 +372,7 @@ async function signTronViaRest(
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        addressNList: TRON_ADDRESS_N,
+        addressNList,
         raw_tx: rawDataHex,
         to_address: toAddress,
         // Stringify without going through Number — 18-decimal TRC-20
@@ -707,20 +742,29 @@ export const handleTronRequest = async (
       return wallet.getPubkeys(TRON_NETWORK_ID);
     }
 
+    // Apps with their own account model (ShapeShift's hdwallet): address at
+    // params[0].addressNList, shown on the device when showDisplay is set.
+    case 'get_address': {
+      const { addressNList, showDisplay } = params?.[0] ?? {};
+      return tronAddressAt(tronAccountPath(addressNList), showDisplay === true);
+    }
+
     // dApp flow (window.tronWeb.trx.sign). Payload: params[0] is a full
     // transaction built by tronweb — { txID, raw_data, raw_data_hex, ... }.
     // We parse the first contract to extract display hints (to_address,
     // amount) the vault / firmware need, run the approval loop, then
-    // return the signed tx for the dApp to broadcast itself.
+    // return the signed tx for the dApp to broadcast itself. An app that
+    // holds other accounts names the signing one in params[1].addressNList.
     case 'tron_sign':
     case 'signTransaction': {
       const tx = params?.[0];
       if (!tx || typeof tx !== 'object' || !tx.raw_data_hex) {
         throw createProviderRpcError(4000, 'tron_sign expects a built transaction with raw_data_hex');
       }
+      const addressNList = params?.[1]?.addressNList ? tronAccountPath(params[1].addressNList) : TRON_ADDRESS_N;
 
       const decoded = await decodeTronTx(tx);
-      const sender = await getTronAddress(true);
+      const sender = await tronAddressAt(addressNList);
 
       if (decoded.ownerAddress && decoded.ownerAddress !== sender) {
         // dApps occasionally hard-code an owner address from a cached
@@ -731,6 +775,15 @@ export const handleTronRequest = async (
           `Transaction owner (${decoded.ownerAddress}) does not match connected KeepKey address (${sender}).`,
         );
       }
+
+      // A memo (raw_data.data, hex) is shown for approval, so it must be the one in the signed bytes.
+      const memoHex = tx.raw_data?.data ? String(tx.raw_data.data).toLowerCase() : '';
+      if (memoHex && (!/^([0-9a-f]{2})+$/.test(memoHex) || !String(tx.raw_data_hex).toLowerCase().includes(memoHex))) {
+        throw createProviderRpcError(4000, 'Transaction memo (raw_data.data) is not in raw_data_hex');
+      }
+      const memo = memoHex
+        ? new TextDecoder().decode(Uint8Array.from(memoHex.match(/../g) ?? [], h => parseInt(h, 16)))
+        : undefined;
 
       if (!requestInfo.id) requestInfo.id = uuidv4();
       // Always emit type='transfer'. The shared "other" approval
@@ -778,6 +831,7 @@ export const handleTronRequest = async (
         functionSelector: decoded.functionSelector,
         tronGridTx: tx,
         rawDataHex: tx.raw_data_hex,
+        memo,
         // Shape the "other" approval UI reads. `amount` stays as a raw
         // base-units decimal string — formatAmount in the UI does the
         // BigInt-safe division by `decimals`.
@@ -809,7 +863,7 @@ export const handleTronRequest = async (
         throw createProviderRpcError(4001, 'User denied transaction');
       }
 
-      const signatureHex = await signTronViaRest(tx.raw_data_hex, decoded.toAddress, decoded.amountRaw);
+      const signatureHex = await signTronViaRest(tx.raw_data_hex, decoded.toAddress, decoded.amountRaw, addressNList);
 
       // Preserve any existing `signature` array from the dApp (multi-sig
       // case) and append ours; most dApps pass in an unsigned tx so this

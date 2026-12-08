@@ -28,6 +28,8 @@ export const Chain = {
   Ton: 'TON',
   Tron: 'TRX',
   Hive: 'HIVE',
+  Zcash: 'ZEC',
+  Monero: 'XMR',
 } as const;
 
 export type ChainValue = (typeof Chain)[keyof typeof Chain];
@@ -58,6 +60,8 @@ export const ChainToNetworkId: Record<string, string> = {
   TON: 'ton:-239',
   TRX: 'tron:27Lqcw',
   HIVE: 'hive:beeab0de',
+  ZEC: 'bip122:00040fe8ec8471911baa1db1266ea15d',
+  XMR: 'monero:418015bb9ae982a1975da7d79277c270',
 };
 
 // ---- NetworkIdToChain (reverse map) ----
@@ -92,6 +96,8 @@ export const COIN_MAP_LONG: Record<string, string> = {
   TON: 'ton',
   TRX: 'tron',
   HIVE: 'hive',
+  ZEC: 'zcash',
+  XMR: 'monero',
 };
 
 // ---- availableChainsByWallet (replaces @pioneer-platform/pioneer-caip's version) ----
@@ -154,6 +160,8 @@ const NETWORK_SLIP44: Record<string, string> = {
   'tron:27Lqcw': 'slip44:195',
   'ton:-239': 'slip44:607',
   'hive:beeab0de': 'slip44:1275',
+  'bip122:00040fe8ec8471911baa1db1266ea15d': 'slip44:133',
+  'monero:418015bb9ae982a1975da7d79277c270': 'slip44:128',
 };
 
 export function networkIdToIcon(networkId: string): string {

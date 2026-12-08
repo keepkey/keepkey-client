@@ -11,6 +11,8 @@ import { handleBitcoinRequest } from './chains/bitcoinHandler';
 import { handleBitcoinCashRequest } from './chains/bitcoinCashHandler';
 import { handleDogecoinRequest } from './chains/dogecoinHandler';
 import { handleLitecoinRequest } from './chains/litecoinHandler';
+import { handleZcashRequest } from './chains/zcashHandler';
+import { handleMoneroRequest } from './chains/moneroHandler';
 import { handleDashRequest } from './chains/dashHandler';
 import { handleCosmosRequest } from './chains/cosmosHandler';
 import { handleOsmosisRequest } from './chains/osmosisHandler';
@@ -22,6 +24,7 @@ import { handleTonRequest } from './chains/tonHandler';
 import { handleHiveRequest } from './chains/hiveHandler';
 import type { ProviderRpcError } from './utils';
 import { createProviderRpcError, formatUserError } from './utils';
+import { assertSendableAsset } from './assertSendableAsset';
 import { openSidePanel, setApprovalBadge } from './popup';
 import { waitForApprovalDecision } from './approvalWait';
 import { getPendingRequests, recordProviderCall, recordSite, registerPending, settlePending } from './providerLog';
@@ -220,6 +223,7 @@ const routeWalletRequest = async (
     console.log(tag, 'method:', method);
     if (!chain) throw Error('Chain not provided!');
     if (!requestInfo) throw Error('Cannot validate request! Refusing to proceed.');
+    if (method === 'transfer') assertSendableAsset(chain, params?.[0]?.caip);
 
     switch (chain) {
       case 'ethereum': {
@@ -243,6 +247,12 @@ const routeWalletRequest = async (
         console.log(tag, 'checkpoint handle litecoin');
         return await handleLitecoinRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);
         break;
+      }
+      case 'zcash': {
+        return await handleZcashRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);
+      }
+      case 'monero': {
+        return await handleMoneroRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);
       }
       case 'dash': {
         return await handleDashRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);

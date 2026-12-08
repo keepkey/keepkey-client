@@ -63,9 +63,11 @@ const Balances = ({ onSelectAsset, showAddBlockchain, setShowAddBlockchain }: Ba
   // balance AMOUNT — not USD value — keeps a held asset visible even when its
   // price is missing/0. The complete catalog stays one tap away via
   // "+ Add blockchain", so empty chains no longer render as $0.00 rows.
-  const heldNetworkIds = new Set(
-    balances.filter(bal => parseFloat(bal.balance ?? bal.amount ?? '0') > 0).map(bal => bal.networkId),
-  );
+  // Zcash always shows, and Monero whenever Desktop offers it (its row is `pinned`).
+  const heldNetworkIds = new Set([
+    'bip122:00040fe8ec8471911baa1db1266ea15d',
+    ...balances.filter(bal => bal.pinned || parseFloat(bal.balance ?? bal.amount ?? '0') > 0).map(bal => bal.networkId),
+  ]);
   const sortedAssets = [...assets]
     .filter((asset: any) => heldNetworkIds.has(asset.networkId))
     .sort((assetA: any, assetB: any) => {
@@ -185,8 +187,10 @@ const Balances = ({ onSelectAsset, showAddBlockchain, setShowAddBlockchain }: Ba
               // sub-line when it differs from the asset name — on an L2 the
               // shared "ETH" ticker is otherwise ambiguous (§5).
               const qty = `${integer}.${largePart}${largePart === '0000' ? smallPart : ''}`;
-              const subtitle =
-                chainName && chainName !== asset.name
+              const statusText = balances.find(b => b.caip === asset.caip)?.statusText;
+              const subtitle = statusText
+                ? statusText
+                : chainName && chainName !== asset.name
                   ? `${qty} ${asset.symbol} · ${chainName}`
                   : `${qty} ${asset.symbol}`;
 
@@ -196,7 +200,12 @@ const Balances = ({ onSelectAsset, showAddBlockchain, setShowAddBlockchain }: Ba
                   icon={<AssetIcon src={asset.icon} symbol={asset.symbol} size={28} />}
                   title={asset.name}
                   subtitle={subtitle}
-                  value={`$${formatUsd(totalUsdValue.toString())}`}
+                  value={
+                    // No price is not a zero price.
+                    chainBalances.some(b => b.priceUnavailable) && !totalUsdValue
+                      ? '—'
+                      : `$${formatUsd(totalUsdValue.toString())}`
+                  }
                   delayMs={index * 50}
                   onClick={() => onSelectAsset(asset)}
                 />

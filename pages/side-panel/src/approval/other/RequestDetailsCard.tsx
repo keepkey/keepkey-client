@@ -159,6 +159,17 @@ export default function RequestDetailsCard({ transaction }: any) {
   //     `request[0]` would render "[object Object]" via decodeMessage.
   // dApp Solana transactions: render the background's decode instead of the
   // generic TO/AMOUNT table, which has nothing to show for them ("N/A").
+  if (transaction?.type === 'transfer' && transaction?.solanaTx) {
+    const { amount, symbol, to, fee } = transaction.summary;
+    return (
+      <>
+        <Text fontSize="sm" mb={3} wordBreak="break-all">
+          Send {amount} {symbol} to {to} (fee {fee})
+        </Text>
+        <SolanaTxDetails summary={transaction.solanaTx} />
+      </>
+    );
+  }
   if (transaction?.type === 'solana_signTransaction' || transaction?.type === 'solana_signAndSendTransaction') {
     return <SolanaTxDetails summary={transaction?.solanaTx} error={transaction?.solanaTxError} />;
   }
@@ -461,6 +472,14 @@ export default function RequestDetailsCard({ transaction }: any) {
                     <Badge>destinationTag:</Badge>
                   </Td>
                   <Td>{payment.destinationTag || 'none'}</Td>
+                </Tr>
+              )}
+              {unsignedTx?.memo && (
+                <Tr>
+                  <Td>
+                    <Badge>Memo:</Badge>
+                  </Td>
+                  <Td wordBreak="break-all">{unsignedTx.memo}</Td>
                 </Tr>
               )}
             </Tbody>

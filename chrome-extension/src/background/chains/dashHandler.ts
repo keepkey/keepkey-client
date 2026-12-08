@@ -6,6 +6,7 @@ import { utxoAccountFromPubkeyRow } from '../utxoDerive';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleUtxoPassthrough } from './utxoPassthrough';
 
 export const handleDashRequest = async (
   method: string,
@@ -86,6 +87,6 @@ export const handleDashRequest = async (
       }
     }
     default:
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
+      return handleUtxoPassthrough('dash', method, params, requestInfo, requireApproval);
   }
 };

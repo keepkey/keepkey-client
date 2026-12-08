@@ -58,6 +58,7 @@ const ACCOUNT_CHAINS = [
   'dogecoin',
   'litecoin',
   'dash',
+  'zcash',
   'thorchain',
   'mayachain',
   'cosmos',

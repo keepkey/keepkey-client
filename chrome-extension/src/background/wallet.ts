@@ -202,6 +202,10 @@ export async function probeDevice(): Promise<boolean> {
  */
 let initInFlight: Promise<WalletState> | null = null;
 
+// ponytail: in memory, so a service-worker restart asks once more.
+let pairDeclined = false;
+export const wasPairingDeclined = () => pairDeclined;
+
 export function init(): Promise<WalletState> {
   // Single-flight: collapse concurrent/rapid init calls into ONE SDK creation.
   // The boot timer, the 5s health-poll retry, and ON_START from the side panel
@@ -255,12 +259,20 @@ async function doInit(): Promise<WalletState> {
 
     // Create SDK instance (pairs with vault on localhost:1646 only when keyForSdk
     // is undefined — i.e. no key or a vault-rejected key; no device needed).
-    const sdk = await KeepKeySdk.create({
-      apiKey: keyForSdk,
-      baseUrl: VAULT_BASE_URL,
-      serviceName: 'KeepKey Browser Extension',
-      serviceImageUrl: 'https://pioneers.dev/coins/keepkey.png',
-    });
+    let sdk: Awaited<ReturnType<typeof KeepKeySdk.create>>;
+    try {
+      sdk = await KeepKeySdk.create({
+        apiKey: keyForSdk,
+        baseUrl: VAULT_BASE_URL,
+        serviceName: 'KeepKey Browser Extension',
+        serviceImageUrl: 'https://pioneers.dev/coins/keepkey.png',
+      });
+    } catch (e) {
+      // The user said no (or let the prompt expire): background retries must not ask again.
+      if (/pairing (rejected|request timed out)/i.test((e as Error)?.message || String(e))) pairDeclined = true;
+      throw e;
+    }
+    pairDeclined = false;
 
     // Sign routes default to the SDK's 30s deadline; give them device time.
     if (!applyDeviceTimeouts(sdk)) {

@@ -12,6 +12,7 @@ import {
   Tab,
   TabPanel,
   Divider,
+  Text,
 } from '@chakra-ui/react';
 import React, { useEffect, useState } from 'react';
 import RequestFeeCard from './RequestFeeCard';
@@ -43,6 +44,12 @@ export function EvmTransaction({ transaction, reloadEvents, handleResponse }: an
 
   return (
     <Stack>
+      {transaction.tokenSend && (
+        <Text fontSize="sm" mb={3} wordBreak="break-all">
+          Send {transaction.tokenSend.amount} {transaction.tokenSend.symbol} to {transaction.tokenSend.to} (token{' '}
+          {transaction.tokenSend.contract})
+        </Text>
+      )}
       <ProjectInfoCard transaction={transaction} />
 
       <Divider />
