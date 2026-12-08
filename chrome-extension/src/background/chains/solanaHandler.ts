@@ -6,6 +6,7 @@ import { SOLANA_DEVNET } from '../testnetPresets';
 import { v4 as uuidv4 } from 'uuid';
 import * as wallet from '../wallet';
 import { createProviderRpcError, createTimeoutError } from '../utils';
+import { signatureComplete } from '../signatureComplete';
 import { assertMatchingClearSignReport, getClearSignReport, type ClearSignReport } from '../clearSignReport';
 import { requireMessageSigningFirmware } from '../firmware';
 import { summarizeSolanaTx } from './solanaTxSummary';
@@ -963,7 +964,7 @@ export const handleSolanaRequest = async (
       const messageBase64 = toBase64(messageArray);
       const signatureArray = await signMessageViaRest(messageBase64, resolveSolanaAccountIndex(params, requestInfo));
 
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
       return signatureArray;
     }
 
@@ -994,7 +995,7 @@ export const handleSolanaRequest = async (
       // Return the fully signed transaction (vault replaces dummy sig at bytes 1-64)
       const signedTxArray = fromBase64(txSignResult.serializedTx);
 
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
       return signedTxArray;
     }
 
@@ -1250,7 +1251,7 @@ export const handleSolanaRequest = async (
       } catch (e) {
         console.warn(tag, 'Failed to persist off-chain signature on event:', e);
       }
-      chrome.runtime.sendMessage({ action: 'signature_complete', eventId: requestInfo.id }).catch(() => {});
+      signatureComplete(requestInfo.id);
 
       // Return both — caller needs `publicKey` to identify which device
       // identity signed (Solana off-chain spec ties signer identity to
