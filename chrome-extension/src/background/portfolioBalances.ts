@@ -114,11 +114,16 @@ export async function fetchPortfolioEntries(
     carried.push(...previous.filter(b => networks.has(b.networkId)).map(b => ({ ...b })));
   });
   // Per-chain failures inside a 200: keep the rows the response didn't return.
-  const fresh = new Set(entries.map(e => String(e?.caip).toLowerCase()));
+  // Matched per caip+pubkey: BTC/LTC send several xpubs under one caip, and one
+  // timing out while another answers must not drop the late xpub's balance.
+  // Rows cached before rows carried `pubkey` fall back to caip-only matching.
+  // A fresh row without a pubkey covers its whole caip.
+  const caipOf = (r: any) => String(r?.caip).toLowerCase();
+  const pk = (r: any) => String(r.pubkey).toLowerCase();
+  const fresh = new Set(entries.flatMap(e => (e?.pubkey ? [`${caipOf(e)}|${pk(e)}`, `${caipOf(e)}|*`] : [caipOf(e)])));
+  const isFresh = (b: any) => fresh.has(caipOf(b)) || fresh.has(b.pubkey ? `${caipOf(b)}|${pk(b)}` : `${caipOf(b)}|*`);
   carried.push(
-    ...previous
-      .filter(b => failedNetworks.has(String(b.networkId).toLowerCase()) && !fresh.has(String(b.caip).toLowerCase()))
-      .map(b => ({ ...b })),
+    ...previous.filter(b => failedNetworks.has(String(b.networkId).toLowerCase()) && !isFresh(b)).map(b => ({ ...b })),
   );
   return {
     entries,

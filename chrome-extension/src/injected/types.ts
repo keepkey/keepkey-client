@@ -64,7 +64,9 @@ export type ChainType =
   | 'keplr'
   | 'solana'
   | 'tron'
-  | 'hive';
+  | 'hive'
+  | 'zcash'
+  | 'monero';
 
 export interface WalletProvider {
   network: string;

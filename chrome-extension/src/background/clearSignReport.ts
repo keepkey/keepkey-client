@@ -97,6 +97,7 @@ function isReport(value: any): value is ClearSignReport {
     value &&
     (value.version === 1 || value.version === 2) &&
     typeof value.transactionFingerprint === 'string' &&
+    value.transactionFingerprint.trim().length > 0 &&
     /^P[0-5]$/.test(value.protectionLevel) &&
     typeof value.headline === 'string' &&
     value.simulation &&

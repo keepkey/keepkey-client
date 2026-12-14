@@ -224,6 +224,25 @@ describe('fetchPortfolioEntries: partial failure keeps last-known rows', () => {
     expect(r.carried).toEqual([]);
   });
 
+  it('BTC with two xpubs: one times out, the other answers; the late xpub keeps its last-known row', async () => {
+    const BTC2 = { caip: BTC.caip, pubkey: 'zpub-test' };
+    const btcNet = 'bip122:000000000019d6689c085ae165831e93';
+    const prev = [
+      { networkId: btcNet, caip: BTC.caip, pubkey: BTC.pubkey, balance: '0.1', isNative: true },
+      { networkId: btcNet, caip: BTC.caip, pubkey: BTC2.pubkey, balance: '0.2', isNative: true },
+    ];
+    route(
+      () =>
+        json({
+          balances: [{ caip: BTC.caip, pubkey: BTC.pubkey, balance: '0.15' }],
+          meta: { failures: [{ caip: BTC.caip, reason: 'timeout' }] },
+        }),
+      () => json({ balances: [] }),
+    );
+    const r = await fetchPortfolioEntries([BTC, BTC2], false, 'automatic', prev);
+    expect(r.carried).toEqual([prev[1]]);
+  });
+
   it('carried rows are copies, not the cached objects', async () => {
     route(
       () => json({ balances: gwRows }),

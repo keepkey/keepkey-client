@@ -10,6 +10,7 @@ import type {
 } from './types';
 import { KeepKeySolanaWallet } from './solana-wallet-standard';
 import { registerSolanaWallet } from './solana-wallet-register';
+import { KeepKeyBitcoinWallet } from './bitcoin-wallet-standard';
 import { KeepKeySolanaProvider } from './solana-provider';
 import { KeepKeyTronProvider } from './tron-provider';
 import { createHiveKeychainShim } from './hive-provider';
@@ -565,6 +566,10 @@ import { requestTimeoutFor } from './requestTimeouts';
       thorchain: createWalletObject('thorchain'),
       mayachain: createWalletObject('mayachain'),
       ripple: createWalletObject('ripple'),
+      zcash: createWalletObject('zcash'),
+      tron: createWalletObject('tron'),
+      // Answers only while KeepKey Desktop has Monero on (sign or nothing); otherwise each call is refused.
+      monero: createWalletObject('monero'),
     };
 
     // Mount providers.
@@ -631,6 +636,8 @@ import { requestTimeoutFor } from './requestTimeouts';
     try {
       const solanaWallet = new KeepKeySolanaWallet(walletRequest);
       registerSolanaWallet(solanaWallet);
+      // Bitcoin Wallet Standard (bitcoin:connect). The register helper is chain-agnostic.
+      registerSolanaWallet(new KeepKeyBitcoinWallet(walletRequest, solanaWallet.icon));
     } catch (_e) {
       // swallow; Solana registration is best-effort
     }

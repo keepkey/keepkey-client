@@ -1,6 +1,6 @@
 {
   "name": "@extension/content-runtime-script",
-  "version": "0.0.41",
+  "version": "0.0.42",
   "description": "chrome extension - content runtime script",
   "private": true,
   "sideEffects": true,

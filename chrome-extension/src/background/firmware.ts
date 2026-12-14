@@ -20,6 +20,9 @@ const REQUIRED = { major: 7, minor: 14, patch: 1 } as const;
 // Hive (SLIP-0048 keys + Graphene transfer signing) shipped in 7.15.0;
 // anything older returns Failure_UnknownMessage for the Hive message types.
 const REQUIRED_HIVE = { major: 7, minor: 15, patch: 0 } as const;
+// HiveSignMessage / HiveSignOperations are not in 7.15 or 7.16 (they answer
+// "Unknown message"); Desktop gates the same routes at 7.17.0.
+export const REQUIRED_HIVE_SIGN = { major: 7, minor: 17, patch: 0 } as const;
 
 export interface FirmwareVersion {
   major: number;
@@ -83,20 +86,24 @@ export async function requireMessageSigningFirmware(label: string): Promise<void
 
 /**
  * Throw a user-facing error if the connected KeepKey is on firmware
- * older than 7.15.0 (the release that ships Hive support).
+ * older than `min` (default 7.15.0, the release that ships Hive transfers).
  */
-export async function requireHiveFirmware(label: string): Promise<void> {
+export async function requireHiveFirmware(
+  label: string,
+  min: { major: number; minor: number; patch: number } = REQUIRED_HIVE,
+): Promise<void> {
+  const want = `${min.major}.${min.minor}.${min.patch}`;
   const v = await readVersion();
   if (!v) {
     throw createProviderRpcError(
       -32603,
-      `${label} requires firmware 7.15.0 — could not read device firmware version. Plug in your KeepKey and try again.`,
+      `${label} requires firmware ${want} — could not read device firmware version. Plug in your KeepKey and try again.`,
     );
   }
-  if (!meetsMin(v, REQUIRED_HIVE)) {
+  if (!meetsMin(v, min)) {
     throw createProviderRpcError(
       4200,
-      `${label} requires firmware 7.15.0 or later. Your KeepKey is on ${v.major}.${v.minor}.${v.patch}. Update via the KeepKey Vault desktop app and retry.`,
+      `${label} requires firmware ${want} or later. Your KeepKey is on ${v.major}.${v.minor}.${v.patch}. Update via KeepKey Desktop and retry.`,
     );
   }
 }

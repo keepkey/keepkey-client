@@ -1,6 +1,6 @@
 {
   "name": "@extension/zipper",
-  "version": "0.0.41",
+  "version": "0.0.42",
   "description": "chrome extension - zipper",
   "private": true,
   "sideEffects": false,
@@ -25,7 +25,7 @@
   "devDependencies": {
     "@extension/tsconfig": "workspace:*",
     "fast-glob": "^3.3.2",
-    "fflate": "^0.8.2",
+    "fflate": "^0.8.3",
     "tsx": "^4.23.13"
   }
 }

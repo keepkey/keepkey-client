@@ -48,7 +48,7 @@ export function assertProviderMatchesCaip(
   if (!requested) throw createProviderRpcError(4000, `Not an EVM asset: ${caip}`);
 
   const assetRef = caip.split('/')[1];
-  if (assetRef && !assetRef.startsWith('slip44:')) {
+  if (assetRef && !assetRef.startsWith('slip44:') && !/^(erc20|bep20):0x[0-9a-fA-F]{40}$/.test(assetRef)) {
     throw createProviderRpcError(
       4000,
       `Token sends are not supported from this screen yet (${caip}). Nothing was signed.`,
