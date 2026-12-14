@@ -6,6 +6,7 @@ import { utxoAccountFromPubkeyRow } from '../utxoDerive';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleUtxoPassthrough } from './utxoPassthrough';
 
 export const handleLitecoinRequest = async (
   method: string,
@@ -86,6 +87,6 @@ export const handleLitecoinRequest = async (
       }
     }
     default:
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
+      return handleUtxoPassthrough('litecoin', method, params, requestInfo, requireApproval);
   }
 };

@@ -97,6 +97,13 @@ const createApiKeyStorage = (): ApiKeyStorage => {
 
 export const keepKeyApiKeyStorage = createApiKeyStorage();
 
+// Stable pairing identity for this install, generated once. KeepKey Desktop
+// reuses the existing pairing for a known clientId instead of minting a new key
+// every time the extension re-pairs.
+export const vaultClientIdStorage = createStorage<string>('keepkey-vault-client-id', '', {
+  storageType: StorageType.Local,
+});
+
 // Agent mode (MCP bridge, EPIC_mcp_agent_bridge.md): when on, the background
 // connects to the vault's /bex-bridge socket and answers read-only
 // introspection tools. Default OFF.

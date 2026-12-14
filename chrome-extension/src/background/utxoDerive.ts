@@ -14,8 +14,8 @@ import { ripemd160 } from '@noble/hashes/legacy';
 const bs58check = base58check(sha256);
 
 interface CoinParams {
-  p2pkhVersion: number;
-  p2shVersion: number;
+  p2pkhVersion: number | number[]; // Zcash transparent uses a two-byte version
+  p2shVersion?: number; // absent: no p2sh-p2wpkh (Zcash has no segwit)
   bech32Hrp?: string;
   cashaddrPrefix?: string;
 }
@@ -32,6 +32,8 @@ const COIN_BY_GENESIS: Record<string, CoinParams> = {
   '00000000001a91e3dace36e2be3bf030': { p2pkhVersion: 0x1e, p2shVersion: 0x16 },
   // Dash
   '000007d91d1254d60e2dd1ae58038307': { p2pkhVersion: 0x4c, p2shVersion: 0x10 },
+  // Zcash (transparent t1 / t3)
+  '00040fe8ec8471911baa1db1266ea15d': { p2pkhVersion: [0x1c, 0xb8] },
 };
 
 function paramsForNetwork(networkId: string): CoinParams {
@@ -43,7 +45,7 @@ function paramsForNetwork(networkId: string): CoinParams {
   return params;
 }
 
-function hash160(pubkey: Uint8Array): Uint8Array {
+export function hash160(pubkey: Uint8Array): Uint8Array {
   return ripemd160(sha256(pubkey));
 }
 
@@ -59,17 +61,18 @@ function normalizeToXpub(extKey: string): string {
   return bs58check.encode(decoded);
 }
 
-function deriveReceiveChildPubkey(extKey: string): Uint8Array {
+export function deriveReceiveChildPubkey(extKey: string, change = 0, index = 0): Uint8Array {
   const hd = HDKey.fromExtendedKey(normalizeToXpub(extKey));
-  const child = hd.derive('m/0/0');
+  const child = hd.derive(`m/${change}/${index}`);
   if (!child.publicKey) throw new Error('Derivation produced no public key');
   return child.publicKey;
 }
 
-function encodeP2PKH(pubkey: Uint8Array, version: number): string {
-  const payload = new Uint8Array(21);
-  payload[0] = version;
-  payload.set(hash160(pubkey), 1);
+function encodeP2PKH(pubkey: Uint8Array, version: number | number[]): string {
+  const prefix = typeof version === 'number' ? [version] : version;
+  const payload = new Uint8Array(prefix.length + 20);
+  payload.set(prefix);
+  payload.set(hash160(pubkey), prefix.length);
   return bs58check.encode(payload);
 }
 
@@ -166,11 +169,14 @@ export interface DeriveArgs {
   xpub: string;
   scriptType?: string;
   networkId: string;
+  /** Child under the account key; default the first receive address (0/0). */
+  change?: number;
+  index?: number;
 }
 
-export function deriveUtxoAddress({ xpub, scriptType, networkId }: DeriveArgs): string {
+export function deriveUtxoAddress({ xpub, scriptType, networkId, change = 0, index = 0 }: DeriveArgs): string {
   const params = paramsForNetwork(networkId);
-  const pubkey = deriveReceiveChildPubkey(xpub);
+  const pubkey = deriveReceiveChildPubkey(xpub, change, index);
 
   // BCH always returns cashaddr — keepkey firmware does the same, and a
   // base58 "1..." legacy BCH address looks like a BTC address to users.
@@ -183,6 +189,7 @@ export function deriveUtxoAddress({ xpub, scriptType, networkId }: DeriveArgs): 
     case 'p2pkh':
       return encodeP2PKH(pubkey, params.p2pkhVersion);
     case 'p2sh-p2wpkh':
+      if (params.p2shVersion === undefined) throw new Error(`No p2sh-p2wpkh for network ${networkId}`);
       return encodeP2SHP2WPKH(pubkey, params.p2shVersion);
     case 'p2wpkh': {
       if (!params.bech32Hrp) throw new Error(`No bech32 HRP for network ${networkId}`);

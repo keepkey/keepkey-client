@@ -23,7 +23,11 @@ const cannotVerify = (symbol: string) =>
 
 /** Before approval: compare the exact signed amounts and fees with live funds.
  * Missing/malformed reads fail closed. A verified empty balance stays zero. */
-export async function assertAffordableDesktopBuild(networkId: string, build: TxBuildResponse): Promise<void> {
+export async function assertAffordableDesktopBuild(
+  networkId: string,
+  build: TxBuildResponse,
+  tokenDenom?: string,
+): Promise<void> {
   const chain = ACCOUNT_NETWORKS[networkId];
   const xrp = networkId === XRP_NETWORK;
   if (!chain && !xrp) {
@@ -46,7 +50,7 @@ export async function assertAffordableDesktopBuild(networkId: string, build: TxB
     msg.to_address !== summary.to ||
     !Array.isArray(msg.amount) ||
     msg.amount.length !== 1 ||
-    msg.amount[0].denom !== denom ||
+    msg.amount[0].denom !== (tokenDenom ?? denom) ||
     (!xrp && (body.signerAddress !== msg.from_address || tx.chain_id !== networkId.slice(7)))
   )
     throw badBuild();
@@ -100,6 +104,8 @@ export async function assertAffordableDesktopBuild(networkId: string, build: TxB
           balances.set(coin.denom, unsignedInteger(coin.amount));
         }
         balance = balances.get(denom) ?? 0n;
+        // A bank token is spent from its own balance; the network fee still comes from the native one.
+        if (tokenDenom && amount > (balances.get(tokenDenom) ?? 0n)) balance = -1n;
         if (bankFee) {
           // These chains charge outside the amino fee. Pull current parameters,
           // rather than trusting Desktop's static RUNE/CACAO fee template.
@@ -116,7 +122,7 @@ export async function assertAffordableDesktopBuild(networkId: string, build: TxB
     } catch {
       continue;
     }
-    if (amount + actualFee + reserve > balance) {
+    if ((tokenDenom ? 0n : amount) + actualFee + reserve > balance) {
       throw new Error(
         `Insufficient ${summary.symbol} spendable funds for the amount and network fee${xrp ? ' after account reserves' : ''}. Nothing was signed.`,
       );

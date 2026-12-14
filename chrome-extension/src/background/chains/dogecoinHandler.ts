@@ -6,6 +6,7 @@ import { utxoAccountFromPubkeyRow } from '../utxoDerive';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleUtxoPassthrough } from './utxoPassthrough';
 
 export const handleDogecoinRequest = async (
   method: string,
@@ -89,6 +90,6 @@ export const handleDogecoinRequest = async (
       }
     }
     default:
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
+      return handleUtxoPassthrough('dogecoin', method, params, requestInfo, requireApproval);
   }
 };

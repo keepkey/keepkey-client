@@ -5,6 +5,7 @@ import * as wallet from '../wallet';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer, cosmosSignedSerialized } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleAminoPassthrough } from './aminoPassthrough';
 
 const TAG = ' | cosmosHandler | ';
 
@@ -89,6 +90,6 @@ export const handleCosmosRequest = async (
       }
     }
     default:
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
+      return handleAminoPassthrough('cosmos', method, params, requestInfo, requireApproval);
   }
 };

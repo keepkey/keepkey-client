@@ -9,7 +9,7 @@
  * a user's Approve button would refuse.
  *
  * Only options that actually change what gets signed are exposed. Today that
- * is the EVM fee-warning choice (read back by applyFeeChoiceFromStorage). The
+ * is the EVM fee-warning choice. The
  * approval UI's EVM gas selector and UTXO fee-rate selector are NOT exposed:
  * signing never reads what they write, so offering them would repeat the UI's
  * lie. Wire them into signing first, then add them here.

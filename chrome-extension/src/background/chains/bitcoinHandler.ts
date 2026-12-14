@@ -2,10 +2,16 @@ import { requestStorage } from '@extension/storage';
 import { v4 as uuidv4 } from 'uuid';
 import { Chain, ChainToNetworkId, shortListSymbolToCaip, caipToNetworkId } from '../chainConfig';
 import * as wallet from '../wallet';
-import { utxoAccountFromPubkeyRow } from '../utxoDerive';
+import {
+  deriveReceiveChildPubkey,
+  deriveUtxoAddress,
+  normalizePubkeyRows,
+  utxoAccountFromPubkeyRow,
+} from '../utxoDerive';
 import { createProviderRpcError } from '../utils';
 import { broadcastViaPioneer } from '../fetchUtils';
 import { buildViaDesktop } from './buildViaDesktop';
+import { handleUtxoPassthrough } from './utxoPassthrough';
 
 const TAG = ' | bitcoinHandler | ';
 
@@ -29,6 +35,26 @@ export const handleBitcoinRequest = async (
       return [accounts];
     }
 
+    case 'bitcoin_connect': {
+      // Wallet Standard `bitcoin:connect`: the native segwit (BIP84) receive address of each account, in account
+      // order, with its public key (hex).
+      const networkId = ChainToNetworkId[Chain.Bitcoin];
+      const accountIndex = (r: any) => (r.address_n ?? r.addressNList ?? [])[2] ?? 0;
+      const segwitRows = () =>
+        normalizePubkeyRows(wallet.getPubkeys(networkId)).filter((r: any) => r.script_type === 'p2wpkh' && r.pubkey);
+      // Nothing cached (e.g. the extension restarted while the KeepKey was locked): ask Desktop now. When the KeepKey
+      // is locked this throws Desktop's "locked" error, so the app shows why instead of an empty account list.
+      if (segwitRows().length === 0) await wallet.refreshPubkeys(true);
+      const rows = segwitRows();
+      if (rows.length === 0) throw createProviderRpcError(4100, 'No Bitcoin account found in KeepKey Desktop');
+      return rows
+        .sort((a: any, b: any) => accountIndex(a) - accountIndex(b))
+        .map((r: any) => ({
+          address: deriveUtxoAddress({ xpub: r.pubkey, scriptType: 'p2wpkh', networkId }),
+          publicKey: Array.from(deriveReceiveChildPubkey(r.pubkey), b => b.toString(16).padStart(2, '0')).join(''),
+        }));
+    }
+
     case 'request_balance': {
       // Return balance from pubkeys (balance fetching is now separate)
       return [null]; // Balance fetching deferred to Pioneer API HTTP calls
@@ -37,11 +63,6 @@ export const handleBitcoinRequest = async (
     case 'request_paths': {
       const paths = wallet.getPaths().filter((p: any) => p.networks.includes(ChainToNetworkId[Chain.Bitcoin]));
       return paths;
-    }
-
-    case 'request_pubkeys': {
-      const pubkeys = wallet.getPubkeys(ChainToNetworkId[Chain.Bitcoin]);
-      return pubkeys;
     }
 
     case 'transfer': {
@@ -134,8 +155,7 @@ export const handleBitcoinRequest = async (
         throw createProviderRpcError(4200, 'User denied transaction');
       }
     }
-    default: {
-      throw createProviderRpcError(4200, `Method ${method} not supported`);
-    }
+    default:
+      return handleUtxoPassthrough('bitcoin', method, params, requestInfo, requireApproval);
   }
 };

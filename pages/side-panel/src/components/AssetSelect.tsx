@@ -60,6 +60,7 @@ const CHAIN_DISPLAY_NAMES: Record<string, string> = {
   litecoin: 'Litecoin',
   dogecoin: 'Dogecoin',
   dash: 'Dash',
+  zcash: 'Zcash',
   ethereum: 'Ethereum',
   arbitrum: 'Arbitrum',
   avalanche: 'Avalanche',

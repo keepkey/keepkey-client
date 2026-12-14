@@ -70,9 +70,12 @@ describe('assertProviderMatchesCaip', () => {
     expect(thrown(() => assertProviderMatchesCaip(undefined, { chainId: '0x1' })).code).toBe(4000);
   });
 
-  it('throws on a token caip even when the chain matches (only native sends are built)', () => {
+  it('allows an ERC-20 on the active chain and refuses other token kinds', () => {
     expect(() =>
       assertProviderMatchesCaip('eip155:1/erc20:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', { chainId: '0x1' }),
+    ).not.toThrow();
+    expect(() =>
+      assertProviderMatchesCaip('eip155:1/erc721:0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d', { chainId: '0x1' }),
     ).toThrow(/Token sends are not supported/);
   });
 });

@@ -1,3 +1,4 @@
+import { formatEther } from 'ethers';
 import { Box, Flex, Link, Switch, Text } from '@chakra-ui/react';
 import React, { useState, useEffect } from 'react';
 import { getExplorerAddressUrl } from '@extension/shared/lib/utils/explorerUrls';
@@ -44,13 +45,13 @@ export default function LegacyTx({ transaction }: any) {
   const nativeSymbol = (networkId && EVM_NATIVE_GAS[networkId]?.symbol) || 'ETH';
 
   const valueHex: string = tx.value || '0x0';
-  let nativeValue = 0;
+  let nativeValue = '0';
   try {
-    nativeValue = Number(BigInt(valueHex)) / 1e18;
+    nativeValue = formatEther(valueHex);
   } catch {
-    nativeValue = 0;
+    nativeValue = '0';
   }
-  const valueUsd = price !== null && nativeValue > 0 ? (price * nativeValue).toFixed(2) : null;
+  const valueUsd = price !== null && Number(nativeValue) > 0 ? (price * Number(nativeValue)).toFixed(2) : null;
 
   const to: string | undefined = tx.to;
   const explorerUrl = networkId && to ? getExplorerAddressUrl(networkId, to) : null;
@@ -61,6 +62,7 @@ export default function LegacyTx({ transaction }: any) {
       <KvRow label="Network" title={tx.chainId != null ? `chainId ${tx.chainId}` : undefined}>
         {networkName ?? (tx.chainId != null ? String(tx.chainId) : '—')}
       </KvRow>
+      {tx.from && <KvRow label="From">{tx.from}</KvRow>}
       <KvRow label={data ? 'Contract' : 'Recipient'} title={to}>
         {to ? (
           explorerUrl ? (
