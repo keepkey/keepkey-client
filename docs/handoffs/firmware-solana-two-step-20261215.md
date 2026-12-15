@@ -15,7 +15,7 @@ Both repositories have local branch `feat/solana-two-step` under the Vault check
 | `modules/device-protocol` | `bd3409106554e04eedc7b525d547a211a987ff3c` | `d634601b55feb04c41eaf87e883e73b7ab92ac55` |
 | `modules/keepkey-firmware` | `296aa1e2c8a84078a70361b3c59bbfff5ecb9d5e` | `c233d1a585188dd7d607d3d52374cbe0b7f92281` |
 
-Firmware pins the same protocol at `deps/device-protocol`. The companion commits are hdwallet `ab43d6fc`, Vault `da2082384` and browser extension `062ff3a`. Use a clean checkout with the matching submodules for integration. Rebuild hdwallet and the generated bindings before testing Desktop.
+Firmware pins the same protocol at `deps/device-protocol`. The companion commits are hdwallet `ab43d6fc`, Vault `ccc275dcd` and browser extension `d08c7ae`. See the [paired-client test plan](vault-solana-swap-review.md#test-the-bex-integration). Use a clean checkout with the matching submodules for integration. Rebuild hdwallet and the generated bindings before testing Desktop.
 
 ### Import the two bundled commits
 

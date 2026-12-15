@@ -2,7 +2,7 @@
 
 **Decision proposed for firmware, device-protocol, Desktop and BEX · 2026-12-14**
 
-Two-step signing is implemented locally for selected Desktop transactions. See the [commit list and QA gates](vault-solana-swap-review.md#two-step-signing-on-the-local-feature-branch). Compact physical review remains a separate proposal. Keep the current board and display for both experiments. The [cross-chain requirement](firmware-swap-review-20261214.md) counts physical pages and holds, even when the decoder identifies a single swap.
+Two-step signing is implemented locally for native SOL sends and eligible built-in swap deposits in Desktop and BEX. See the [commit list and QA gates](vault-solana-swap-review.md#two-step-signing-on-the-local-feature-branch). Compact physical review remains a separate proposal. Keep the current board and display for both experiments. The [cross-chain requirement](firmware-swap-review-20261214.md) counts physical pages and holds, even when the decoder identifies a single swap.
 
 | Case | Device review | Message to sign |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ Propose a jointly versioned increase in certified coverage. Hash the complete or
 
 [Ledger's provider](https://developers.ledger.com/docs/ledger-wallet-provider/blockchains/solana#two-step-signing) refreshes after approval. For KeepKey, **refresh after the verified review and before the final hold**. This lets the user authorize the final transaction once, with no stored permission to sign after leaving the review. If the refresh takes too long, abort. A third-party site must never opt itself in through arbitrary request parameters.
 
-**Eligibility for the first version.** Require an explicit Desktop-built route that accepts refreshed bytes, an unlocked device with negotiated support, a canonical legacy or v0 transaction, one required signer owned by the device, an empty signature slot, complete verification and a known-valid provider window where applicable. Exclude RFQs, durable nonces, version 1, unknown submission contracts, existing signatures, uncertain broadcasts and both BEX dApp signing methods. Do not advertise support based on version strings.
+**Eligibility for the first version.** Require a wallet-built native transfer or an explicit Desktop-built swap route that accepts refreshed bytes, an unlocked device with negotiated support, a canonical legacy or v0 transaction, one required signer owned by the device, an empty signature slot, complete verification and a known-valid provider window where applicable. Exclude RFQs, durable nonces, version 1, unknown submission contracts, existing signatures, uncertain broadcasts and both BEX dApp signing methods. Do not advertise support based on version strings.
 
 ### Device exchange on the feature branch
 
@@ -65,7 +65,7 @@ See the [Vault implementation handoff](vault-solana-swap-review.md) for the curr
 
 Desktop's [`replaceSolanaBlockhash`](https://github.com/keepkey/keepkey-vault/blob/5f2d7f0b5bbd635724155afd85c227e23235bb52/projects/keepkey-vault/src/bun/solana-tx.ts#L90-L106) can construct a candidate. [The ClearSign report](https://github.com/keepkey/keepkey-vault/blob/5f2d7f0b5bbd635724155afd85c227e23235bb52/projects/keepkey-vault/src/bun/solana-effects.ts#L181) and [certified request](https://github.com/keepkey/keepkey-vault/blob/5f2d7f0b5bbd635724155afd85c227e23235bb52/projects/keepkey-vault/src/bun/solana-certified-registry.ts#L344-L378) are bound to specific bytes. Fetch new evidence before proceeding. A simulated blockhash replacement does not update the signing payload.
 
-BEX 0.0.42 keeps [`assertMatchingClearSignReport`](../../chrome-extension/src/background/clearSignReport.ts) and the original dApp message unchanged. Future BEX support requires a separate negotiated flow, explicit route permission, independent final-byte and signature verification, and fresh matching evidence. Never loosen fingerprint equality to make this work.
+The BEX feature branch keeps [`assertMatchingClearSignReport`](../../chrome-extension/src/background/clearSignReport.ts) and the original dApp message unchanged. The side panel uses [separate negotiated routes](vault-solana-swap-review.md#paired-client-api) for native SOL sends and eligible built-in swaps. The submitter verifies the final message, signature and refreshed evidence. Never loosen fingerprint equality to make this work.
 
 ## 3. Hardware decision and acceptance
 
