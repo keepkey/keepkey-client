@@ -7,6 +7,7 @@ import { Spinner } from '@chakra-ui/react';
 import { T, SWAP_KEYFRAMES, colorForSymbol } from './theme';
 import type { SwapAsset, UiAsset, SwapQuote, SwapHistoryRecord, SwapTrackingStatus } from './types';
 import { swapExecutionParams } from './swapExecution';
+import { canRequestSolanaSwapReview } from '../../../../packages/shared/lib/utils/solanaSwap';
 import { fetchSwapAssets, fetchSwapQuote, executeSwap, fetchSwapStatus } from './swapApi';
 import { SwapScreen } from './SwapScreen';
 import { SwapReview } from './SwapReview';
@@ -270,8 +271,10 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   };
 
   // Confirm on the review screen → headless execute (drives the device to sign).
+  const executing = useRef(false);
   const confirm = async () => {
-    if (!from || !to || !quote) return;
+    if (!from || !to || !quote || executing.current) return;
+    executing.current = true;
     setExecError(null);
     setSubmittedFrom(from);
     setSubmittedTo(to);
@@ -287,6 +290,8 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
     } catch (e: any) {
       setExecError(e?.message || 'Swap failed');
       setScreen('input');
+    } finally {
+      executing.current = false;
     }
   };
 
@@ -564,7 +569,9 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           <SpinningDevice scale={0.42} durationSeconds={9} label="CONFIRM" />
           <div style={{ fontSize: 14, color: T.text }}>Confirm on your KeepKey</div>
           <div style={{ fontSize: 12, color: T.faint }}>
-            Review the swap details on the device and press the button to sign.
+            {from && to && quote && canRequestSolanaSwapReview(swapExecutionParams(from, to, amount, quote))
+              ? 'Review the swap on your KeepKey. On supported routes, wait for the blockhash refresh, then hold the button to sign.'
+              : 'Review the swap details on the device and press the button to sign.'}
           </div>
         </div>
       )}

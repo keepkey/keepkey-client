@@ -1,8 +1,9 @@
 import React from 'react';
 import { Flex, Card, CardBody, Heading, Button, CloseButton } from '@chakra-ui/react';
 import { SpinningDevice } from '../components/SpinningDevice';
+import { SolanaTransferSteps } from './SolanaTransferSteps';
 
-const AwaitingApproval = ({ onCancel }: { onCancel: () => void }) => {
+const AwaitingApproval = ({ onCancel, twoStep = false }: { onCancel: () => void; twoStep?: boolean }) => {
   return (
     <Flex justify="center" align="center" height="100vh">
       <Card
@@ -22,13 +23,24 @@ const AwaitingApproval = ({ onCancel }: { onCancel: () => void }) => {
             <Heading as="h2" size="md" mb={4} textAlign="center">
               Device Signing Request
             </Heading>
-            <SpinningDevice scale={0.46} durationSeconds={9} label="APPROVE" style={{ marginBottom: 16 }} />
-            <Heading as="h3" size="md" mb={4} textAlign="center">
-              Please approve the transaction on your KeepKey
-            </Heading>
-            <br />
-            or....
-            <br />
+            <SpinningDevice
+              scale={0.46}
+              durationSeconds={9}
+              label={twoStep ? 'REVIEW' : 'APPROVE'}
+              style={{ marginBottom: 16 }}
+            />
+            {twoStep ? (
+              <SolanaTransferSteps />
+            ) : (
+              <>
+                <Heading as="h3" size="md" mb={4} textAlign="center">
+                  Please approve the transaction on your KeepKey
+                </Heading>
+                <br />
+                or....
+                <br />
+              </>
+            )}
             <br />
             <Button variant="outline" onClick={onCancel}>
               Abort Signing

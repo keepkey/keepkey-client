@@ -12,6 +12,9 @@ import { requireMessageSigningFirmware } from '../firmware';
 import { parseSolanaWire, summarizeSolanaTx } from './solanaTxSummary';
 import { jupiterPreview, type VaultSolanaDecode } from './solanaJupiterPreview';
 import { assertSolanaReportBytes, assertSolanaSignedWire } from './solanaSignedWire';
+import { checkSolanaBroadcastLifetime, getSolanaTwoStepSupport, prepareTwoStepTransfer } from './solanaTwoStepApi';
+import type { SignedNativeTransfer } from './solanaTwoStepApi';
+import { AccountTxError } from '../accountTxConfirmation';
 import { ensureQueryKey } from '../pioneerKey';
 
 const TAG = ' | solanaHandler | ';
@@ -78,7 +81,9 @@ async function getSolanaRpcUrl(): Promise<string> {
 const cachedAddresses = new Map<number, string>();
 
 /** Reset cached state (call when device disconnects or wallet re-inits) */
+let solanaSession = 0;
 export function resetSolanaState() {
+  solanaSession++;
   cachedAddresses.clear();
 }
 
@@ -901,6 +906,66 @@ async function broadcastViaRpc(signedTxBase64: string): Promise<string> {
   throw createProviderRpcError(-32603, `All ${ordered.length} Solana RPCs failed broadcast: ${last}`);
 }
 
+// Parse the exact typed decimal. Floating point rounding can turn a
+// different approval amount into the same u64 on the wire.
+function nativeLamports(amount: string): bigint {
+  const text = String(amount).trim();
+  if (!/^(?:[0-9]{1,11}(?:[.][0-9]{0,9})?|[.][0-9]{1,9})$/.test(text)) {
+    throw createProviderRpcError(4000, 'Enter a SOL amount with at most nine decimal places');
+  }
+  const [whole, fraction = ''] = text.split('.');
+  const value = BigInt(whole || '0') * 1000000000n + BigInt(fraction.padEnd(9, '0'));
+  if (value <= 0n || value > 0xffffffffffffffffn) throw createProviderRpcError(4000, 'Invalid SOL amount');
+  return value;
+}
+
+async function assertMainnetSession(session: number) {
+  const ctx = await assetContextStorage.get();
+  if (
+    session !== solanaSession ||
+    ctx?.networkId !== SOLANA_NETWORK_ID ||
+    ctx.caip !== SOLANA_NETWORK_ID + '/slip44:501'
+  ) {
+    throw new Error('The Solana network or wallet changed. Review a new transfer.');
+  }
+}
+
+// Pioneer can accept a transaction even if its response is lost. Never
+// automatically submit again or send a changed transaction to a second RPC.
+async function submitReviewedTransfer(result: SignedNativeTransfer, session: number): Promise<string> {
+  await assertMainnetSession(session);
+  const key = await ensureQueryKey();
+  const rpc = await getSolanaRpcUrl();
+  if (!SOLANA_MAINNET_RPC_URLS.includes(rpc)) throw new Error('Expected Solana mainnet');
+  await checkSolanaBroadcastLifetime(rpc, result.lifetime);
+  await assertMainnetSession(session);
+  try {
+    const response = await fetch(PIONEER_BROADCAST_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: key },
+      body: JSON.stringify({ networkId: SOLANA_NETWORK_ID, serialized: result.serializedTx }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await response.json();
+    if (
+      response.ok &&
+      !data?.error &&
+      !data?.results?.error &&
+      (data?.txid || data?.results?.txid) === result.signature
+    ) {
+      return result.signature;
+    }
+  } catch {
+    // An ambiguous response must not trigger a fresh signature or fallback.
+  }
+  throw new AccountTxError(
+    'Solana submission is unconfirmed. Check transaction history before sending again.',
+    'broadcast_unknown',
+    result.signature,
+  );
+}
+
 export const handleSolanaRequest = async (
   method: string,
   params: any[],
@@ -908,6 +973,7 @@ export const handleSolanaRequest = async (
   ADDRESS: string,
   KEEPKEY_WALLET: any,
   requireApproval: (networkId: string, requestInfo: any, chain: any, method: string, params: any) => Promise<any>,
+  fromSidePanel = false,
 ): Promise<any> => {
   const tag = TAG + ' | handleSolanaRequest | ';
   console.log(tag, 'method:', method);
@@ -1002,13 +1068,20 @@ export const handleSolanaRequest = async (
         throw createProviderRpcError(4000, 'Invalid amount');
       }
       const isToken = String(payload.caip ?? '').includes('/token:');
-      // 1 SOL = 1_000_000_000 lamports. Round to avoid FP leftovers.
-      const lamports = BigInt(Math.round(amountFloat * 1e9));
+      const session = solanaSession;
+      const lamports = isToken ? BigInt(Math.round(amountFloat * 1e9)) : nativeLamports(amountSol);
+      const panelSol = fromSidePanel && payload.caip === SOLANA_NETWORK_ID + '/slip44:501';
+      if (panelSol) await assertMainnetSession(session);
+      const twoStep = panelSol && (await getSolanaTwoStepSupport());
+      if (twoStep && payload.memo)
+        throw createProviderRpcError(4000, 'Two-step SOL transfers do not support a memo yet');
       if (lamports <= 0n) throw createProviderRpcError(4000, 'Amount too small');
 
       // sender and signer MUST use the same account or the built tx won't
       // match the signature. Both derive from acctIdx.
       const acctIdx = typeof payload.accountIndex === 'number' ? payload.accountIndex : 0;
+      if (!Number.isInteger(acctIdx) || acctIdx < 0 || acctIdx > 0x7fffffff)
+        throw createProviderRpcError(4000, 'Invalid Solana account index');
       const sender = await getSolanaAddress(acctIdx, true);
       // Tokens are built by KeepKey Desktop (mint decimals, recipient token account). The form's amount is
       // sent as typed, including Max, which fills in the whole token balance.
@@ -1020,9 +1093,20 @@ export const handleSolanaRequest = async (
         ? build.signBody.raw_tx
         : toBase64(Array.from(buildSolanaTransferTx(sender, recipient, lamports, blockhash!)));
 
-      const reportResult = await getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner: sender })
-        .then(clearSignReport => ({ clearSignReport }))
-        .catch((e: any) => ({ clearSignReportError: e?.message || String(e) }));
+      const review = twoStep
+        ? await prepareTwoStepTransfer(
+            Uint8Array.from(fromBase64(txBase64)),
+            sender,
+            recipient,
+            lamports,
+            solanaAddressN(acctIdx),
+          )
+        : undefined;
+      const reportResult = review
+        ? { clearSignReport: review.clearSignReport }
+        : await getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner: sender })
+            .then(clearSignReport => ({ clearSignReport }))
+            .catch((e: any) => ({ clearSignReportError: e?.message || String(e) }));
       if ('clearSignReport' in reportResult) {
         assertSolanaReportBytes(Uint8Array.from(fromBase64(txBase64)), reportResult.clearSignReport);
       }
@@ -1047,13 +1131,14 @@ export const handleSolanaRequest = async (
           to: recipient,
           amount: amountSol,
           lamports: lamports.toString(),
+          ...(review ? { solanaTwoStep: true } : {}),
           blockhash,
           txBase64,
         },
         // A token send is approved against the decode of the exact bytes Desktop built.
-        ...(build
+        ...(build || review
           ? {
-              summary: build.summary,
+              ...(build ? { summary: build.summary } : {}),
               solanaTx: summarizeSolanaTx(Uint8Array.from(fromBase64(txBase64)), sender),
             }
           : {}),
@@ -1072,8 +1157,20 @@ export const handleSolanaRequest = async (
         throw createProviderRpcError(4001, 'User denied transaction');
       }
 
-      const signResult = await signTransactionViaRest(txBase64, acctIdx, sender, event);
-      const txSignature = await broadcastTransaction(signResult.serializedTx);
+      let txSignature: string;
+      if (review) {
+        await assertMainnetSession(session);
+        const result = await review.sign();
+        await requestStorage.updateEventById(event.id, {
+          clearSignVerification: 'verified',
+          clearSignReport: result.clearSignReport,
+          originalFingerprint: review.clearSignReport.transactionFingerprint,
+        });
+        txSignature = await submitReviewedTransfer(result, session);
+      } else {
+        const signResult = await signTransactionViaRest(txBase64, acctIdx, sender, event);
+        txSignature = await broadcastTransaction(signResult.serializedTx);
+      }
 
       // Persist txid so the approval UI's success state can show it.
       try {

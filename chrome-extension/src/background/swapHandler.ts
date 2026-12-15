@@ -1,6 +1,9 @@
 import { VAULT_LOCKED_MESSAGE } from './vaultDeviceAccess';
 import { SIGNING_TIMEOUT_MS } from '../signingTimeouts';
 import { withServiceWorkerKeepAlive } from './keepAlive';
+import { getSolanaTwoStepSupport } from './chains/solanaTwoStepApi';
+import { canRequestSolanaSwapReview } from '../../../packages/shared/lib/utils/solanaSwap';
+import { base58 } from '@scure/base';
 /**
  * swapHandler — background bridge for the side-panel's native swap UI.
  *
@@ -29,6 +32,16 @@ export interface SwapResponse {
   status: number;
   data?: any;
   error?: string;
+}
+
+function isSolanaTxid(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length < 64 || value.length > 88) return false;
+  try {
+    const signature = base58.decode(value);
+    return signature.length === 64 && signature.some(Boolean);
+  } catch {
+    return false;
+  }
 }
 
 // Resolve the Bearer key the same way wallet.init does: prefer the live SDK
@@ -155,14 +168,36 @@ export async function handleSwapMessage(message: any, cachedBalances: any[]): Pr
     }
 
     case 'execute':
-      // Device-interactive — block on the physical button press.
-      return withServiceWorkerKeepAlive(() =>
-        vaultFetch(
-          '/api/v2/swap/execute',
-          { method: 'POST', body: JSON.stringify(message.params || {}) },
+      return withServiceWorkerKeepAlive(async () => {
+        const params = message.params || {};
+        let twoStep = false;
+        if (canRequestSolanaSwapReview(params)) {
+          try {
+            twoStep = await getSolanaTwoStepSupport();
+          } catch (error) {
+            return {
+              ok: false,
+              status: 0,
+              error: error instanceof Error ? error.message : 'Could not check Solana signing support.',
+            };
+          }
+        }
+        // A lost reply may follow a completed submission. Never redirect,
+        // repeat, or downgrade an execution request after choosing a route.
+        const result = await vaultFetch(
+          twoStep ? '/api/v2/swap/execute-solana-two-step' : '/api/v2/swap/execute',
+          { method: 'POST', body: JSON.stringify(params), redirect: 'error' },
           SIGNING_TIMEOUT_MS,
-        ),
-      );
+        );
+        if (twoStep && (result.status === 0 || (result.ok && !isSolanaTxid(result.data?.txid)))) {
+          return {
+            ok: false,
+            status: result.status,
+            error: 'Desktop did not confirm submission. Check swap history before starting another swap.',
+          };
+        }
+        return result;
+      });
 
     case 'status':
       return vaultFetch(

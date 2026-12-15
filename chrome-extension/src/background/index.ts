@@ -32,7 +32,7 @@ import { getCachedFirmwareVersion } from './firmware';
 
 const HIVE_NETWORK_ID = 'hive:beeab0de';
 import { handleWalletRequest } from './methods';
-import { siteFromSender } from './senderSite';
+import { isSidePanelSender, siteFromSender } from './senderSite';
 import { initMcpBridge } from './mcpBridge';
 import { setApprovalBadge } from './popup';
 import { staticChainAsset } from './chainAssets';
@@ -1316,7 +1316,9 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
           if (method) {
             try {
               // KEEPKEY_WALLET and ADDRESS are passed for backward compat with handler signatures
-              const result = await handleWalletRequest(requestInfo, chain, method, params, null, () => ADDRESS);
+              const result = await handleWalletRequest(
+                requestInfo, chain, method, params, null, () => ADDRESS, isSidePanelSender(sender, chrome.runtime.id),
+              );
 
               // [HANDOFF] log: emit params + result on a single line per call so a
               // dApp-flow audit can be reconstructed by `grep '[HANDOFF]'` in the
@@ -2619,6 +2621,10 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
         }
 
         case 'SWAP_REQUEST': {
+          if (message.action === 'execute' && !isSidePanelSender(sender, chrome.runtime.id)) {
+            sendResponse({ ok: false, status: 403, error: 'Open the KeepKey side panel to execute a swap.' });
+            break;
+          }
           // Native side-panel swap → vault headless swap REST (see swapHandler.ts).
           sendResponse(await handleSwapMessage(message, cachedBalances));
           break;

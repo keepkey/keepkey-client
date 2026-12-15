@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Box, Divider, Flex, Table, Tbody, Tr, Td, Badge, Avatar, IconButton, Text, Tooltip } from '@chakra-ui/react';
 import { CopyIcon, CheckIcon } from '@chakra-ui/icons';
 import SolanaTxDetails from './SolanaTxDetails';
+import { isSolanaTwoStepTransfer } from '../SolanaTransferSteps';
 
 /**
  * Format a raw integer-string amount into a human-readable decimal using
@@ -159,6 +160,19 @@ export default function RequestDetailsCard({ transaction }: any) {
   //     `request[0]` would render "[object Object]" via decodeMessage.
   // dApp Solana transactions: render the background's decode instead of the
   // generic TO/AMOUNT table, which has nothing to show for them ("N/A").
+  if (isSolanaTwoStepTransfer(transaction)) {
+    const fee = transaction.clearSignReport?.simulation?.fee;
+    return (
+      <>
+        {fee?.asset === 'SOL' && typeof fee.amount === 'string' && /^\d{1,20}$/.test(fee.amount) && (
+          <Text fontSize="sm" mb={2}>
+            Network fee {formatAmount(fee.amount, 9)} SOL
+          </Text>
+        )}
+        <SolanaTxDetails summary={transaction.solanaTx} />
+      </>
+    );
+  }
   if (transaction?.type === 'transfer' && transaction?.solanaTx) {
     const { amount, symbol, to, fee } = transaction.summary;
     return (

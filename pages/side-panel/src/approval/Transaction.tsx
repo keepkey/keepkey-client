@@ -8,6 +8,7 @@ import { approvalStorage, requestStorage } from '@extension/storage';
 import { Flex, Spinner, Alert, AlertIcon, Button, Icon } from '@chakra-ui/react';
 import { WarningIcon } from '@chakra-ui/icons';
 import AwaitingApproval from './AwaitingApproval';
+import { isSolanaTwoStepTransfer } from './SolanaTransferSteps';
 import TxidPage from './TxidPage';
 import sendSoundFile from '../assets/sounds/send.mp3';
 import { initialApprovalView } from '@extension/shared';
@@ -405,7 +406,7 @@ const Transaction = ({
 
       {!awaitingDeviceApproval && renderTransaction()}
 
-      {awaitingDeviceApproval && <AwaitingApproval onCancel={handleCancel} />}
+      {awaitingDeviceApproval && <AwaitingApproval onCancel={handleCancel} twoStep={isSolanaTwoStepTransfer(event)} />}
 
       {showRefreshWarning && (
         <Alert status="warning" mt={4}>
