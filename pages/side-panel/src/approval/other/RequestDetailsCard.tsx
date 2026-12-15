@@ -123,8 +123,8 @@ export default function RequestDetailsCard({ transaction }: any) {
       }
     };
 
-    fetchAssetContext();
-  }, []);
+    if (!transaction?.jupiterZ) fetchAssetContext();
+  }, [transaction?.jupiterZ]);
 
   // Event-side hints (set by the chain handler) always win; we only
   // fall back to the global asset context when its caip *matches* the

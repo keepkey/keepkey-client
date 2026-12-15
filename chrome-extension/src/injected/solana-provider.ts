@@ -20,11 +20,14 @@
  * Transaction handling is duck-typed so we never have to bundle
  * @solana/web3.js: the dApp hands us a `Transaction` or
  * `VersionedTransaction`, we serialize it with its own `serialize()`,
- * sign the bytes via the device, then graft the returned fee-payer
+ * sign the bytes via the device, then graft the selected wallet's
  * signature back onto the original object with its own `addSignature()`.
  */
 
 import type { ChainType } from './types';
+import { checkOrderDeadline, readJupiterZOrder } from '../background/chains/solana-jupiterz';
+import { assertSolanaSignedWire } from '../background/chains/solanaSignedWire';
+import { parseSolanaWire } from '../background/chains/solanaTxSummary';
 import { toProviderError } from './provider-error';
 
 type WalletRequestFn = (
@@ -112,28 +115,23 @@ function serializeForSigning(tx: any): Uint8Array {
   return new Uint8Array(tx.serialize({ requireAllSignatures: false, verifySignatures: false }));
 }
 
-// Extract the fee-payer (signer index 0) signature — the first 64 bytes
-// after the shortvec signature count. For any realistic transaction the
-// count is < 128, so the shortvec prefix is a single byte.
-function extractFeePayerSignature(signed: Uint8Array): Uint8Array {
-  const count = signed[0];
-  if (!count) throw new Error('Signed transaction has no signatures');
-  if (count & 0x80) throw new Error('Unexpected multi-byte signature count');
-  return signed.slice(1, 1 + 64);
+// Match the connected signer in the original bytes and use the dApp's
+// own PublicKey instance when attaching a signature. A sponsored swap's
+// first signature belongs to its maker, even if that slot is still blank.
+function signerKey(tx: any, slot: number, address: string) {
+  const key = isVersionedTransaction(tx)
+    ? (tx.message.staticAccountKeys ?? tx.message.accountKeys)?.[slot]
+    : (tx.signatures?.[slot]?.publicKey ?? (slot === 0 ? tx.feePayer : undefined));
+  if ((key?.toBase58?.() ?? key?.toString?.()) !== address || typeof tx.addSignature !== 'function')
+    throw new Error('The transaction no longer has the connected Solana signer');
+  return key;
 }
 
-// The fee payer is the signer at account index 0. Pull the PublicKey
-// straight off the transaction the dApp gave us so we never construct one.
-function feePayerKey(tx: any): any {
-  if (isVersionedTransaction(tx)) {
-    const keys = tx.message?.staticAccountKeys;
-    if (keys && keys.length) return keys[0];
-    throw new Error('Versioned transaction missing account keys');
+function assertSameWire(expected: Uint8Array, tx: any) {
+  const bytes = serializeForSigning(tx);
+  if (expected.length !== bytes.length || expected.some((b, i) => b !== bytes[i])) {
+    throw new Error('Solana transaction changed during approval');
   }
-  if (tx.feePayer) return tx.feePayer;
-  const sig0 = tx.signatures?.[0];
-  if (sig0?.publicKey) return sig0.publicKey;
-  throw new Error('Legacy transaction missing fee payer');
 }
 
 // ---------- Provider ----------
@@ -215,24 +213,41 @@ export class KeepKeySolanaProvider {
   }
 
   async signTransaction<T = any>(transaction: T): Promise<T> {
-    await this.#ensureConnected();
-    const bytes = serializeForSigning(transaction);
-    const signedArray: number[] = await this.#rpc('solana_signTransaction', [Array.from(bytes)]);
-    const signed = new Uint8Array(signedArray);
-    const signature = extractFeePayerSignature(signed);
-    // Graft the device signature back onto the dApp's own object so it can
-    // serialize/broadcast it. Both Transaction and VersionedTransaction
-    // accept a 64-byte Uint8Array here.
-    (transaction as any).addSignature(feePayerKey(transaction), signature);
-    return transaction;
+    return (await this.signAllTransactions([transaction]))[0];
   }
 
   async signAllTransactions<T = any>(transactions: T[]): Promise<T[]> {
-    const out: T[] = [];
-    for (const tx of transactions) {
-      out.push(await this.signTransaction(tx));
+    await this.#ensureConnected();
+    const connected = this.#publicKey!;
+    const address = connected.toBase58();
+    const batch = transactions.map(tx => {
+      const bytes = serializeForSigning(tx);
+      const slot = parseSolanaWire(bytes).signers.indexOf(address);
+      if (slot < 0) throw new Error('This Solana account is not a required signer');
+      const key = signerKey(tx, slot, address);
+      return { tx, key, bytes, slot, order: readJupiterZOrder(bytes) };
+    });
+    const signed: Uint8Array[] = [];
+    const checkBatch = () => {
+      if (this.#publicKey !== connected) throw new Error('Solana wallet changed during approval');
+      for (const item of batch) if (item.order) checkOrderDeadline(item.order);
+    };
+    for (const { bytes } of batch) {
+      checkBatch();
+      const reply = await this.#rpc('solana_signTransaction', [Array.from(bytes), { accountAddress: address }]);
+      const wire = Uint8Array.from(reply as number[]);
+      await assertSolanaSignedWire(bytes, wire, address, false);
+      signed.push(wire);
     }
-    return out;
+    // No partial mutation of the site's objects while another review is pending.
+    checkBatch();
+    for (const { tx, bytes } of batch) assertSameWire(bytes, tx);
+    for (const [i, { tx, slot, key }] of batch.entries()) {
+      const start = 1 + 64 * slot;
+      (tx as any).addSignature(key, signed[i].slice(start, start + 64));
+      assertSameWire(signed[i], tx);
+    }
+    return batch.map(item => item.tx);
   }
 
   async signAndSendTransaction(
@@ -241,7 +256,10 @@ export class KeepKeySolanaProvider {
   ): Promise<{ signature: string; publicKey: PublicKeyLike }> {
     await this.#ensureConnected();
     const bytes = serializeForSigning(transaction);
-    const signature: string = await this.#rpc('solana_signAndSendTransaction', [Array.from(bytes)]);
+    const signature: string = await this.#rpc('solana_signAndSendTransaction', [
+      Array.from(bytes),
+      { accountAddress: this.#publicKey!.toBase58() },
+    ]);
     return { signature, publicKey: this.#publicKey as PublicKeyLike };
   }
 

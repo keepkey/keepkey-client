@@ -78,7 +78,6 @@ const Transaction = ({
     requestAssetContext()
       .then((context: any) => {
         setAssetContext(context); // Set asset context state
-        console.log('assetContext: ', context);
       })
       .catch((error: any) => {
         console.error('Failed to fetch asset context:', error);
@@ -148,7 +147,6 @@ const Transaction = ({
         if (message.explorerTxLink && message.txHash) {
           const finalUrl = message.explorerTxLink + message.txHash;
           setExplorerUrl(finalUrl);
-          console.log('Explorer URL from message:', finalUrl);
         }
 
         setAwaitingDeviceApproval(false);
@@ -258,6 +256,11 @@ const Transaction = ({
   };
 
   const handleCancel = () => {
+    if (event.jupiterZ) {
+      // Only stop this order. A request already submitted must settle.
+      chrome.runtime.sendMessage({ type: 'CANCEL_JUPITERZ', eventId: event.id }).catch(() => {});
+      return;
+    }
     cancelRequest();
     setAwaitingDeviceApproval(false);
     setTransactionInProgress(false);
@@ -351,7 +354,14 @@ const Transaction = ({
 
       {!awaitingDeviceApproval && renderTransaction()}
 
-      {awaitingDeviceApproval && <AwaitingApproval onCancel={handleCancel} twoStep={isSolanaTwoStepTransfer(event)} />}
+      {awaitingDeviceApproval && (
+        <AwaitingApproval
+          onCancel={handleCancel}
+          twoStep={isSolanaTwoStepTransfer(event)}
+          order={event.jupiterZ}
+          sending={event.type === 'solana_signAndSendTransaction'}
+        />
+      )}
 
       {showRefreshWarning && (
         <Alert status="warning" mt={4}>

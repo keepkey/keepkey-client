@@ -1,9 +1,34 @@
 import React from 'react';
 import { Flex, Card, CardBody, Heading, Button, CloseButton } from '@chakra-ui/react';
 import { SpinningDevice } from '../components/SpinningDevice';
+import { JupiterZCard, useOrderSeconds } from './other/JupiterZCard';
+import type { JupiterZOrder } from '../../../../chrome-extension/src/background/chains/solana-jupiterz';
 import { SolanaTransferSteps } from './SolanaTransferSteps';
 
-const AwaitingApproval = ({ onCancel, twoStep = false }: { onCancel: () => void; twoStep?: boolean }) => {
+const AwaitingApproval = ({
+  onCancel,
+  twoStep = false,
+  order,
+  sending,
+}: {
+  onCancel: () => void;
+  twoStep?: boolean;
+  order?: JupiterZOrder;
+  sending?: boolean;
+}) => {
+  const seconds = useOrderSeconds(order);
+  if (order)
+    return (
+      <Flex direction="column" gap="3" p="3" align="center" justify="center" minH="65vh">
+        <Heading as="h2" size="md">
+          Review in Vault and on KeepKey
+        </Heading>
+        <JupiterZCard order={order} seconds={seconds} sending={sending} device />
+        <Button variant="outline" onClick={onCancel}>
+          Cancel request
+        </Button>
+      </Flex>
+    );
   return (
     <Flex justify="center" align="center" height="100vh">
       <Card

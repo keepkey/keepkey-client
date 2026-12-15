@@ -22,7 +22,6 @@ export default function ProjectInfoCard({ transaction }: any) {
 
   useEffect(() => {
     // Check URL
-    console.log('PROPOSAL URL: ', url);
   }, [url]);
 
   return (

@@ -304,6 +304,7 @@ describe('side panel SOL transfer through both REST calls and one submission', (
         switch (path) {
           case '/solana/two-step':
             if (fail === 'probeDenied') return Response.json({ error: 'Signing rejected by user' }, { status: 403 });
+            if (fail === 'locked') return Response.json({ version: 1, available: false, reason: 'locked' });
             if (fail === 'old') return new Response('', { status: 404 });
             return Response.json({ version: 1, available: true, network, capability: 36 });
           case '/solana/two-step/prepare':
@@ -378,6 +379,13 @@ describe('side panel SOL transfer through both REST calls and one submission', (
         originalFingerprint: tx.initial.transactionFingerprint,
       }),
     );
+  });
+
+  it('never falls back to direct signing when locked', async () => {
+    fail = 'locked';
+    await expect(run()).rejects.toThrow('Unlock KeepKey');
+    expect(attempts).toEqual(['/solana/two-step']);
+    expect(submits).toEqual([]);
   });
 
   it.each(['reject', 'disconnect', 'rejectDevice', 'tamper', 'cluster', 'expired', 'invalid'])(

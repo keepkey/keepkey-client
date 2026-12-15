@@ -75,6 +75,8 @@ const requireApproval = async function (
   chain?: any,
   method?: string,
   params?: any,
+  deadline?: number,
+  review?: { signal: AbortSignal; onShown: () => void },
 ): Promise<any> {
   const tag = TAG + ' | requireApproval | ';
   // Set once the bridge's approval mirror has an entry; settled on every exit
@@ -144,6 +146,9 @@ const requireApproval = async function (
 
     // Register before opening the panel so immediate UI or agent decisions are observed.
     const approval = waitForApprovalDecision(requestInfo.id, {
+      deadline,
+      signal: review?.signal,
+      onShown: review?.onShown,
       log: (...args) => console.log(tag, ...args),
       onReady: decide => {
         if (pendingKey) agentDecisions.set(pendingKey, decide);
@@ -155,7 +160,8 @@ const requireApproval = async function (
       },
     });
 
-    await openSidePanel(requestInfo);
+    if (review) void openSidePanel(requestInfo);
+    else await openSidePanel(requestInfo);
     const decision = await approval;
     // Persist the decision: a reopened/reloaded side panel must show this
     // request as in progress, never as a fresh card to approve again.
@@ -346,7 +352,7 @@ const routeWalletRequest = async (
       }
     }
   } catch (error) {
-    console.error(tag, `Error processing method ${method}:`, error);
+    if (chain !== 'solana') console.error(tag, `Error processing method ${method}:`, error);
 
     // Extract error message - prefer structured error message over JSON stringification
     let errorMessage: string;

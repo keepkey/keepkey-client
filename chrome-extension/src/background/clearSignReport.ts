@@ -108,12 +108,16 @@ function isReport(value: any): value is ClearSignReport {
 }
 
 /** Fetch Vault's canonical, read-only report. No protocol decoding belongs here. */
-export async function getClearSignReport(request: ClearSignReportRequest): Promise<ClearSignReport> {
+export async function getClearSignReport(
+  request: ClearSignReportRequest,
+  timeoutMs = REPORT_TIMEOUT_MS,
+): Promise<ClearSignReport> {
   const response = await fetch(`${VAULT_URL}/clearsign/report`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await getVaultApiKey()}` },
     body: JSON.stringify(request),
-    signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const body: any = await response.json().catch(() => null);
   if (!response.ok) throw new Error(body?.error || `Vault report failed: HTTP ${response.status}`);

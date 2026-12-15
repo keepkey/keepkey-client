@@ -1,4 +1,4 @@
-import { ed25519 } from '@noble/curves/ed25519';
+import { verifySolanaSignature } from './solana-jupiterz';
 import { sha256 } from '@noble/hashes/sha256';
 import { base58, hex } from '@scure/base';
 import type { ClearSignReport } from '../clearSignReport';
@@ -53,7 +53,7 @@ export async function assertSolanaSignedWire(
     const offset = 1 + i * SIGNATURE_BYTES;
     const signature = signed.subarray(offset, offset + SIGNATURE_BYTES);
     if (!signature.some(byte => byte !== 0)) throw new Error('Missing required Solana signature');
-    if (!ed25519.verify(signature, message, base58.decode(signer), { zip215: false })) {
+    if (!verifySolanaSignature(signature, message, base58.decode(signer))) {
       throw new Error('Invalid Solana signature for the approved transaction');
     }
   }

@@ -29,7 +29,20 @@ async function request(path: string, body?: object, timeout = 30_000) {
  * may select the original flow. Never downgrade after issuing a review. */
 export async function getSolanaTwoStepSupport(): Promise<boolean> {
   const result = await request('/solana/two-step', undefined, 10_000);
-  if (result.available === false) return false;
+  if (result.available === false) {
+    if (result.reason === 'locked') throw new Error('Unlock KeepKey and review the Solana request again.');
+    if (result.reason !== undefined && result.reason !== 'unsupported') {
+      throw new Error('Solana review unavailable. Check the KeepKey connection and try again.');
+    }
+    // Older Desktop returns 404 or a bare negative response.
+    if (
+      (result.network !== undefined && result.network !== NETWORK) ||
+      (result.capability !== undefined && result.capability !== 36)
+    ) {
+      throw new Error('Invalid Solana two-step capability response.');
+    }
+    return false;
+  }
   if (result.available !== true || result.capability !== 36 || result.network !== NETWORK) {
     throw new Error('Invalid Solana two-step capability response.');
   }

@@ -13,7 +13,13 @@ import * as wallet from './wallet';
 import { keepKeyConnectionCode, VAULT_LOCKED_MESSAGE, isForegroundDeviceRequest } from './vaultDeviceAccess';
 import { synchronizeEthereumAccount } from './evmIdentity';
 import { deriveUtxoAddress } from './utxoDerive';
-import { resetSolanaState, prefetchSolanaAccounts, deriveSolanaAccount } from './chains/solanaHandler';
+import {
+  cancelJupiterZOrder,
+  noteSolanaRequest,
+  resetSolanaState,
+  prefetchSolanaAccounts,
+  deriveSolanaAccount,
+} from './chains/solanaHandler';
 import { handleSwapMessage, resolveAddress } from './swapHandler';
 import { startSwapEventStream, stopSwapEventStream } from './swapEventStream';
 import { resetTonState, prefetchTonAddress } from './chains/tonHandler';
@@ -1268,6 +1274,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
     try {
       switch (message.type) {
         case 'WALLET_REQUEST': {
+          noteSolanaRequest(message.requestInfo);
           // MV3 evicts the service worker after ~30s idle, wiping all in-memory
           // wallet state. A dApp's first RPC (typically eth_requestAccounts)
           // wakes the worker, but boot init runs on a 5s timer and the retry-
@@ -1318,7 +1325,13 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
             try {
               // KEEPKEY_WALLET and ADDRESS are passed for backward compat with handler signatures
               const result = await handleWalletRequest(
-                requestInfo, chain, method, params, null, () => ADDRESS, isSidePanelSender(sender, chrome.runtime.id),
+                requestInfo,
+                chain,
+                method,
+                params,
+                null,
+                () => ADDRESS,
+                isSidePanelSender(sender, chrome.runtime.id),
               );
 
               // [HANDOFF] log: emit params + result on a single line per call so a
@@ -1328,6 +1341,10 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
               // that build the dApp's view of wallet state — if any of those return a
               // value that contradicts mainnet, the dApp builds a doomed request body
               // (e.g. wrong Permit2 nonce → /v1/swap 404).
+              if (chain === 'solana') {
+                sendResponse({ result });
+                break;
+              }
               const resultType = typeof result;
               const resultPreview =
                 resultType === 'string'
@@ -1344,10 +1361,11 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
                 sendResponse(rejection);
                 break;
               }
-              console.log(
-                `[HANDOFF] BEX → content script (${chain}/${method}) ERROR\n  params=${JSON.stringify(params)}\n  error=`,
-                error,
-              );
+              if (chain !== 'solana')
+                console.log(
+                  `[HANDOFF] BEX → content script (${chain}/${method}) ERROR\n  params=${JSON.stringify(params)}\n  error=`,
+                  error,
+                );
               sendResponse({ error: await formatUserError(error) });
             }
           } else {
@@ -1430,6 +1448,13 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
           // the stale set we just cleared.
           chrome.storage.local.remove(PORTFOLIO_CACHE_KEY).catch(() => {});
           sendResponse({ success: true });
+          break;
+        }
+
+        case 'CANCEL_JUPITERZ': {
+          sendResponse({
+            success: isSidePanelSender(sender, chrome.runtime.id) && cancelJupiterZOrder(message.eventId),
+          });
           break;
         }
 

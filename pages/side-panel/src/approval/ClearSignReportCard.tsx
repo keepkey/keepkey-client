@@ -31,7 +31,15 @@ function signedAmount(delta: string, decimals?: number): string {
 }
 
 /** Presentation only: every statement and classification comes from Vault. */
-export default function ClearSignReportCard({ report, error }: { report?: any; error?: string }) {
+export default function ClearSignReportCard({
+  report,
+  error,
+  makerPaysFee = false,
+}: {
+  report?: any;
+  error?: string;
+  makerPaysFee?: boolean;
+}) {
   const details = useDisclosure();
   if (!report && !error) return null;
   if (!report) {
@@ -48,6 +56,17 @@ export default function ClearSignReportCard({ report, error }: { report?: any; e
   }
 
   const simulation = report.simulation || {};
+  // Vault's Solana RPC fee is denominated in lamports. Preserve all nine
+  // decimals and never show the raw integer next to a SOL symbol.
+  const fee = simulation.fee;
+  const solanaFee = fee?.asset === 'SOL';
+  const feeText = solanaFee
+    ? typeof fee.amount === 'string' && /^\d{1,20}$/.test(fee.amount) && BigInt(fee.amount) <= 0xffffffffffffffffn
+      ? signedAmount(BigInt(fee.amount).toString(), 9).slice(1) + ' SOL'
+      : 'Unavailable'
+    : fee
+      ? String(fee.amount) + ' ' + String(fee.asset)
+      : '';
   const findings: any[] = report.findings || [];
   const allRows = decodedRows(findings);
   const action = allRows.find(r => r.key === 'Action');
@@ -193,8 +212,8 @@ export default function ClearSignReportCard({ report, error }: { report?: any; e
 
       {simulation.fee && (
         <Box marginTop="12px">
-          <KvRow label="Estimated fee" last>
-            {simulation.fee.amount} {simulation.fee.asset}
+          <KvRow label={makerPaysFee && solanaFee ? 'Maker network fee' : 'Estimated fee'} last>
+            {feeText}
           </KvRow>
         </Box>
       )}

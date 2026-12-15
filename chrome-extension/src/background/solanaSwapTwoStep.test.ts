@@ -101,6 +101,15 @@ describe('built-in Solana swap execution', () => {
     expect(paths).toEqual(['/solana/two-step', legacy]);
   });
 
+  it.each(['not-ready', 'locked', 'unavailable', 'unknown'])(
+    'never downgrades an interrupted session (%s)',
+    async reason => {
+      const { paths } = responses(Response.json({ ...support, available: false, reason }));
+      expect((await execute()).ok).toBe(false);
+      expect(paths).toEqual(['/solana/two-step']);
+    },
+  );
+
   it.each([401, 423, 500, 200])('does not start execution after an invalid support response (%s)', async status => {
     const { paths } = responses(Response.json({ ...support, network: 'wrong' }, { status }));
     const result = await execute();

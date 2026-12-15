@@ -356,6 +356,11 @@ import { requestTimeoutFor } from './requestTimeouts';
       request: ({ method, params = [] }) => {
         return new Promise((resolve, reject) => {
           walletRequest(method, params, chain, (error, result) => {
+            if (chain === 'solana') {
+              if (error) reject(toProviderError(error, `${method} failed`));
+              else resolve(result);
+              return;
+            }
             if (error) {
               console.log(
                 `[HANDOFF] dApp ← KeepKey (${chain}/${method}) REJECT\n  params=${JSON.stringify(params)}\n  error=`,

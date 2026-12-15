@@ -7,6 +7,8 @@
  */
 
 import type { ChainType } from './types';
+import { assertSolanaSignedWire } from '../background/chains/solanaSignedWire';
+import { checkOrderDeadline, readJupiterZOrder } from '../background/chains/solana-jupiterz';
 import { toProviderError } from './provider-error';
 
 // ---------- Base58 (inline, no external dep) ----------
@@ -150,15 +152,24 @@ export class KeepKeySolanaWallet {
       supportedTransactionVersions: ['legacy', 0] as const,
       signTransaction: async (...inputs: { transaction: Uint8Array; account: WalletAccount; chain?: string }[]) => {
         const outputs: { signedTransaction: Uint8Array }[] = [];
-        for (const { transaction, account } of inputs) {
+        const batch = inputs.map(({ transaction, account, chain }) => {
+          const bytes = Uint8Array.from(transaction);
+          return { bytes, address: account?.address, chain, order: readJupiterZOrder(bytes) };
+        });
+        const checkBatch = () => {
+          for (const item of batch) if (item.order) checkOrderDeadline(item.order);
+        };
+        for (const { bytes, address, chain } of batch) {
+          checkBatch();
           const signedArray: number[] = await this.#rpc('solana_signTransaction', [
-            Array.from(transaction),
-            { accountAddress: account?.address },
+            Array.from(bytes),
+            { accountAddress: address, ...(chain ? { chain } : {}) },
           ]);
-          outputs.push({
-            signedTransaction: new Uint8Array(signedArray),
-          });
+          const signedTransaction = Uint8Array.from(signedArray);
+          await assertSolanaSignedWire(bytes, signedTransaction, address, false);
+          outputs.push({ signedTransaction });
         }
+        checkBatch();
         return outputs;
       },
     },
@@ -170,10 +181,10 @@ export class KeepKeySolanaWallet {
         ...inputs: { transaction: Uint8Array; account: WalletAccount; chain?: string; options?: any }[]
       ) => {
         const outputs: { signature: Uint8Array }[] = [];
-        for (const { transaction, account } of inputs) {
+        for (const { transaction, account, chain } of inputs) {
           const txSig: string = await this.#rpc('solana_signAndSendTransaction', [
             Array.from(transaction),
-            { accountAddress: account?.address },
+            { accountAddress: account?.address, ...(chain ? { chain } : {}) },
           ]);
           // txSig is a base58 transaction signature string — decode to bytes
           outputs.push({

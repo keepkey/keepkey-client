@@ -1,4 +1,5 @@
 import { base58, hex } from '@scure/base';
+import type { JupiterZOrder } from './solana-jupiterz';
 import type { ParsedSolanaWire } from './solanaTxSummary';
 
 const JUPITER_V6 = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
@@ -27,6 +28,8 @@ export interface VaultSolanaDecode {
   requiresBlindSigningConsent?: boolean;
   firmwareCannotSign?: boolean;
   solanaDecoded?: {
+    jupiterZ?: JupiterZOrder;
+    feePayer?: string;
     version: string;
     staticAccountCount: number;
     instructions: DecodedInstruction[];

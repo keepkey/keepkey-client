@@ -1,3 +1,4 @@
+import { checkJupiterZRequest, checkOrderDeadline, readJupiterZOrder, type JupiterZOrder } from './solana-jupiterz';
 import { buildViaDesktop } from './buildViaDesktop';
 import { readFromVault } from '../vaultDeviceAccess';
 import { readSolanaVaultResponse, solanaConnectionError } from './solanaVaultResponse';
@@ -83,8 +84,31 @@ const cachedAddresses = new Map<number, string>();
 
 /** Reset cached state (call when device disconnects or wallet re-inits) */
 let solanaSession = 0;
+// Only a browser-identified side panel can cancel an in-flight order.
+// Remove the handle before submitting. The provider may already have it.
+const activeOrders = new Map<string, { controller: AbortController; origin?: string }>();
+// Chrome's service worker may need to reconnect to Vault. Include that
+// time, without trusting a timestamp from the page or persisting a timer.
+const arrivals = new WeakMap<object, number>();
+export function noteSolanaRequest(info: { method?: string; chain?: string } | undefined) {
+  if (
+    info?.chain === 'solana' &&
+    (info.method === 'solana_signTransaction' || info.method === 'solana_signAndSendTransaction')
+  ) {
+    arrivals.set(info, performance.now());
+  }
+}
+export function cancelJupiterZOrder(id: string): boolean {
+  const pending = activeOrders.get(id);
+  if (!pending) return false;
+  pending.controller.abort();
+  activeOrders.delete(id);
+  return true;
+}
 export function resetSolanaState() {
   solanaSession++;
+  for (const pending of activeOrders.values()) pending.controller.abort();
+  activeOrders.clear();
   cachedAddresses.clear();
 }
 
@@ -96,8 +120,8 @@ export function resetSolanaState() {
 export async function prefetchSolanaPubkey(): Promise<void> {
   try {
     await getSolanaAddress();
-  } catch (e: any) {
-    console.log(TAG, 'Solana prefetch skipped:', e?.message || e);
+  } catch {
+    console.debug(TAG, 'Solana prefetch skipped');
   }
 }
 
@@ -116,8 +140,8 @@ export async function prefetchSolanaAccounts(): Promise<void> {
   for (const idx of indices) {
     try {
       await getSolanaAddress(idx);
-    } catch (e: any) {
-      console.log(TAG, `Solana prefetch account ${idx} skipped:`, e?.message || e);
+    } catch {
+      console.debug(TAG, 'Solana account prefetch skipped');
     }
   }
 }
@@ -282,7 +306,8 @@ function resolveSolanaAccountIndex(params: any[], requestInfo: any): number {
   if (typeof addr === 'string') {
     const match = wallet.getPubkeys(SOLANA_NETWORK_ID).find((pk: any) => pk.address === addr);
     if (match) return typeof match.accountIndex === 'number' ? match.accountIndex : 0;
-    throw createProviderRpcError(4000, `Unknown Solana account: ${addr}`);
+    for (const [index, cached] of cachedAddresses) if (cached === addr) return index;
+    throw createProviderRpcError(4000, 'Unknown Solana account');
   }
   return 0;
 }
@@ -338,8 +363,8 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
       script_type: 'solana',
       accountIndex,
     });
-  } catch (e) {
-    console.warn(TAG, 'Failed to cache Solana address:', e);
+  } catch {
+    console.warn(TAG, 'Could not cache Solana address');
   }
 
   return address;
@@ -386,9 +411,21 @@ async function requestUserApproval(
   requestInfo: any,
   method: string,
   params: any[],
-  requireApproval: (networkId: string, requestInfo: any, chain: any, method: string, params: any) => Promise<any>,
+  requireApproval: (
+    networkId: string,
+    requestInfo: any,
+    chain: any,
+    method: string,
+    params: any,
+    deadline?: number,
+    review?: { signal: AbortSignal; onShown: () => void },
+  ) => Promise<any>,
+  review?: { signal: AbortSignal; onShown: () => void },
 ) {
-  await requestStorage.addEvent(event);
+  const order: JupiterZOrder | undefined = event.jupiterZ;
+  if (order) checkOrderDeadline(order);
+  const saved = await requestStorage.addEvent(event);
+  if (saved === false) throw createProviderRpcError(-32603, 'Failed to create approval event');
   chrome.runtime
     .sendMessage({
       action: 'TRANSACTION_CONTEXT_UPDATED',
@@ -402,9 +439,15 @@ async function requestUserApproval(
     'solana',
     method,
     params,
+    order?.expiresAt,
+    review,
   );
+  if (order) {
+    checkOrderDeadline(order);
+    if (approval?.timedOut) throw createTimeoutError('Solana approval timed out. Request a new quote.');
+  }
   if (!approval?.success) {
-    throw createProviderRpcError(4001, 'User rejected the request');
+    throw createProviderRpcError(4001, 'User rejected the request', undefined, 'user_rejected');
   }
 }
 
@@ -419,15 +462,16 @@ function getApiKey(): string {
 }
 
 /** Vault's independent decode is advisory. Never hide a failed lookup or decode. */
-async function decodeTransactionViaRest(txBase64: string): Promise<VaultSolanaDecode> {
+async function decodeTransactionViaRest(txBase64: string, timeoutMs = 15_000): Promise<VaultSolanaDecode> {
   try {
     const resp = await fetch(`${VAULT_URL}/solana/decode-transaction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getApiKey()}` },
       body: JSON.stringify({ raw_tx: txBase64 }),
+      redirect: 'error',
       // No device involved, so this is a plain RPC-speed call — but it does one
       // ALT lookup for v0 messages. Short timeout: the approval card is waiting.
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
       return { solanaDecodeError: `vault decode failed: HTTP ${resp.status}`, requiresBlindSigningConsent: true };
@@ -445,47 +489,136 @@ async function decodeTransactionViaRest(txBase64: string): Promise<VaultSolanaDe
   }
 }
 
-/** Freeze a single wire transaction for local review, both Vault previews and signing. */
-async function buildTxApprovalEvent(requestInfo: any, method: string, params: any[], owner: string) {
+// Site-supplied bytes stay immutable from the first synchronous snapshot.
+// A hardware order never enters the Desktop-built transfer refresh path.
+async function buildTxApprovalEvent(requestInfo: any, method: string, params: any[], accountIndex: number) {
+  const started = arrivals.get(requestInfo) ?? performance.now();
+  arrivals.delete(requestInfo);
+  const session = solanaSession;
   const bytes = params[0];
   if (!Array.isArray(bytes) || bytes.length > 1232 || bytes.some(b => !Number.isInteger(b) || b < 0 || b > 255)) {
     throw createProviderRpcError(4000, 'Invalid Solana transaction bytes');
   }
+  const requestedOwner = params[1]?.accountAddress ?? requestInfo?.solanaAccountAddress;
   const original = Uint8Array.from(bytes);
-  const txBase64 = toBase64(bytes);
+  const txBase64 = toBase64(Array.from(original));
+  const order = readJupiterZOrder(original);
+  const timingId = order ? uuidv4() : undefined;
+  const mark = (stage: string) => {
+    if (order) console.debug('[JupiterZ]', timingId, stage, Math.round(performance.now() - started), 'ms');
+  };
+  if (order) {
+    // The content bridge independently correlates the page reply. Scope
+    // even preflight failures to this order, never the page's counter.
+    requestInfo.id = uuidv4();
+    mark('parsed');
+    checkOrderDeadline(order);
+    if (params[1]?.chain && params[1].chain !== 'solana:mainnet')
+      throw createProviderRpcError(4000, 'JupiterZ requires Solana mainnet');
+  }
   let wire;
   try {
     wire = parseSolanaWire(original);
   } catch (e) {
     throw createProviderRpcError(4000, `Cannot review Solana transaction: ${e instanceof Error ? e.message : e}`);
   }
-  if (!wire.signers.includes(owner)) {
+  const owner = await getSolanaAddress(accountIndex, true);
+  const checkSession = () => {
+    if (session !== solanaSession) throw createProviderRpcError(4100, 'Solana wallet changed. Review again.');
+    if (order) checkOrderDeadline(order);
+  };
+  checkSession();
+  mark('signer');
+  if (requestedOwner != null && requestedOwner !== owner) {
+    throw createProviderRpcError(4100, 'The selected Solana account changed. Reconnect and review the order again.');
+  }
+  if (wire.signers.filter(address => address === owner).length !== 1) {
     throw createProviderRpcError(4000, 'The selected Solana account is not a signer of this transaction');
   }
+  if (order) {
+    checkJupiterZRequest(
+      original,
+      order,
+      owner,
+      solanaAddressN(accountIndex),
+      method === 'solana_signAndSendTransaction',
+    );
+    if ((await assetContextStorage.get())?.networkId === SOLANA_DEVNET.networkId)
+      throw createProviderRpcError(4000, 'JupiterZ requires Solana mainnet');
+    checkSession();
+  }
+  const previewBudget = order ? Math.max(1, Math.min(3000, order.expiresAt - Date.now())) : undefined;
   const [decoded, reportResult] = await Promise.all([
-    decodeTransactionViaRest(txBase64),
-    getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner })
+    decodeTransactionViaRest(txBase64, previewBudget).finally(() => mark('decode')),
+    getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner }, previewBudget)
+      .finally(() => mark('report'))
       .then(clearSignReport => ({ clearSignReport }))
       .catch((e: any) => ({ clearSignReportError: e?.message || String(e) })),
   ]);
+  checkSession();
+  const desktopOrder = decoded.solanaDecoded?.jupiterZ;
+  if (order || desktopOrder) {
+    if (
+      !order ||
+      !desktopOrder ||
+      decoded.solanaDecodeError ||
+      decoded.solanaDecoded?.feePayer !== order.maker ||
+      Object.entries(order).some(([key, value]) => desktopOrder[key as keyof JupiterZOrder] !== value)
+    ) {
+      throw createProviderRpcError(
+        4000,
+        'JupiterZ order does not match the Desktop preview. Check the connected Vault build.',
+      );
+    }
+    const report = 'clearSignReport' in reportResult ? reportResult.clearSignReport : undefined;
+    if (!matchesOrderReport(report, order) || decoded.firmwareCannotSign) {
+      throw createProviderRpcError(4000, 'Vault could not review the original JupiterZ order. Request a new quote.');
+    }
+  }
   if ('clearSignReport' in reportResult) {
     assertSolanaReportBytes(original, reportResult.clearSignReport, wire.messageOffset);
   }
   const event: any = buildEvent(requestInfo, method, params);
   event.unsignedTx = { ...decoded, kind: 'solana', txBase64 };
   event.solanaTx = summarizeSolanaTx(wire, owner);
-  event.jupiterPreview = jupiterPreview(wire, owner, decoded);
+  if (order) event.jupiterZ = order;
+  else event.jupiterPreview = jupiterPreview(wire, owner, decoded);
   Object.assign(event, reportResult);
-  return { event, txBase64 };
+  mark('ready');
+  return { event, txBase64, owner, order, checkSession, mark };
+}
+
+// The alpha performs a native review of the trade terms. It does not
+// authenticate deployed code. Never turn a new or missing desktop report
+// into an implicit upgrade of the P1 warning.
+function matchesOrderReport(report: ClearSignReport | undefined, order: JupiterZOrder): boolean {
+  return (
+    report?.chain === 'Solana' &&
+    (report.version === 1 || report.version === 2) &&
+    report.transactionFingerprint === order.messageSha256 &&
+    report.descriptor?.expiresAt === order.expiresAt &&
+    report.descriptor.source === 'none' &&
+    report.descriptor.authenticated === false &&
+    report.protectionLevel === 'P1' &&
+    ['success', 'incomplete', 'unavailable'].includes(report.simulation?.status)
+  );
 }
 
 async function signTransactionViaRest(
   txBase64: string,
   accountIndex: number,
   owner: string,
-  event: { id: string; type: string; unsignedTx: { firmwareCannotSign?: boolean }; clearSignReport?: ClearSignReport },
+  event: {
+    id: string;
+    type: string;
+    jupiterZ?: JupiterZOrder;
+    unsignedTx: { firmwareCannotSign?: boolean };
+    clearSignReport?: ClearSignReport;
+  },
+  cancelSignal?: AbortSignal,
 ): Promise<{ serializedTx: string }> {
-  const { clearSignReport: preflightReport, id: eventId } = event;
+  const { clearSignReport: preflightReport, id: eventId, jupiterZ: order } = event;
+  if (order) checkOrderDeadline(order);
   if (event.unsignedTx.firmwareCannotSign === true) {
     throw createProviderRpcError(4000, 'KeepKey firmware cannot sign this Solana transaction');
   }
@@ -493,6 +626,9 @@ async function signTransactionViaRest(
     throw createProviderRpcError(4000, 'Vault blocked this Solana transaction');
   }
   const apiKey = getApiKey();
+  const timeout = AbortSignal.timeout(
+    order ? Math.max(1, Math.min(SIGNING_TIMEOUT_MS, order.expiresAt - Date.now())) : SIGNING_TIMEOUT_MS,
+  );
   let resp: Response;
   try {
     resp = await fetch(`${VAULT_URL}/solana/sign-transaction`, {
@@ -507,12 +643,21 @@ async function signTransactionViaRest(
       }),
       // Wait on the user holding the device button — see the matching
       // comment in signMessageViaRest for the rationale.
-      signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
+      redirect: 'error',
+      signal: cancelSignal ? AbortSignal.any([timeout, cancelSignal]) : timeout,
     });
   } catch (error) {
+    if (order) checkOrderDeadline(order);
     throw solanaConnectionError(error);
   }
+  if (order) checkOrderDeadline(order);
   const result = await readSolanaVaultResponse(resp, true);
+  if (order) {
+    checkOrderDeadline(order);
+    if (!matchesOrderReport(result?.clearSignReport, order)) {
+      throw createProviderRpcError(-32603, 'Vault did not return a matching JupiterZ report');
+    }
+  }
   const clearSignVerification = assertMatchingClearSignReport(preflightReport, result.clearSignReport);
   if (result.clearSignReport?.protectionLevel === 'P0') {
     throw createProviderRpcError(-32603, 'Vault blocked this Solana transaction');
@@ -534,6 +679,15 @@ async function signTransactionViaRest(
     );
   } catch (e) {
     throw createProviderRpcError(-32603, `Invalid signed Solana transaction: ${e instanceof Error ? e.message : e}`);
+  }
+  if (order) {
+    checkOrderDeadline(order);
+    if (
+      typeof result.signature !== 'string' ||
+      result.signature !== toBase64(fromBase64(serializedTx).slice(65, 129))
+    ) {
+      throw createProviderRpcError(-32603, 'Missing or mismatched JupiterZ taker signature');
+    }
   }
   if (eventId) {
     await requestStorage.updateEventById(eventId, {
@@ -912,20 +1066,28 @@ async function submitReviewedTransfer(result: SignedNativeTransfer, session: num
   if (!SOLANA_MAINNET_RPC_URLS.includes(rpc)) throw new Error('Expected Solana mainnet');
   await checkSolanaBroadcastLifetime(rpc, result.lifetime);
   await assertMainnetSession(session);
+  return submitOnce(result, key);
+}
+
+// A lost response may mean the provider already accepted the signed wire.
+async function submitOnce(result: { serializedTx: string; signature: string }, key: string, order?: JupiterZOrder) {
+  if (order) checkOrderDeadline(order);
   try {
     const response = await fetch(PIONEER_BROADCAST_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: key },
       body: JSON.stringify({ networkId: SOLANA_NETWORK_ID, serialized: result.serializedTx }),
       redirect: 'error',
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(order ? Math.min(10_000, Math.max(1, order.expiresAt - Date.now())) : 30000),
     });
     const data = await response.json();
+    const ids = [data?.txid, data?.results?.txid].filter(id => id != null);
     if (
       response.ok &&
       !data?.error &&
       !data?.results?.error &&
-      (data?.txid || data?.results?.txid) === result.signature
+      ids.length > 0 &&
+      ids.every(id => id === result.signature)
     ) {
       return result.signature;
     }
@@ -954,13 +1116,18 @@ export const handleSolanaRequest = async (
   switch (method) {
     // ---- Connect ----
     case 'solana_connect': {
-      const address = await getSolanaAddress(0, true);
-      console.log(tag, 'Connected with address:', address);
-      return address;
+      return getSolanaAddress(0, true);
     }
 
     // ---- Disconnect ----
     case 'solana_disconnect': {
+      // A site can withdraw its own pending prompts. It cannot cancel a
+      // different site's approval or an already-submitted transaction.
+      const origin = requestInfo?.origin;
+      if (origin)
+        for (const [id, current] of activeOrders) {
+          if (current.origin === origin) cancelJupiterZOrder(id);
+        }
       cachedAddresses.clear();
       console.log(tag, 'Disconnected');
       return true;
@@ -1009,17 +1176,98 @@ export const handleSolanaRequest = async (
       return signatureArray;
     }
 
-    // ---- Sign transaction ----
-    case 'solana_signTransaction': {
+    // Website orders stay on their original blockhash. For sign-only the
+    // website gets a partial wire and owns completion and execution.
+    case 'solana_signTransaction':
+    case 'solana_signAndSendTransaction': {
       const accountIndex = resolveSolanaAccountIndex(params, requestInfo);
-      const owner = await getSolanaAddress(accountIndex, true);
-      const { event, txBase64 } = await buildTxApprovalEvent(requestInfo, method, params, owner);
-      await requestUserApproval(event, requestInfo, method, params, requireApproval);
-      const txSignResult = await signTransactionViaRest(txBase64, accountIndex, owner, event);
-      const signedTxArray = fromBase64(txSignResult.serializedTx);
+      const { event, txBase64, owner, order, checkSession, mark } = await buildTxApprovalEvent(
+        requestInfo,
+        method,
+        params,
+        accountIndex,
+      );
+      const cancel = order ? new AbortController() : undefined;
+      const assertCurrent = () => {
+        checkSession();
+        if (cancel?.signal.aborted)
+          throw createProviderRpcError(4001, 'Signing cancelled.', undefined, 'user_rejected');
+      };
+      const checkMainnet = async () => {
+        if (order && (await assetContextStorage.get())?.networkId === SOLANA_DEVNET.networkId)
+          throw createProviderRpcError(4000, 'The network changed. Review a new quote.');
+        assertCurrent();
+      };
+      if (cancel) activeOrders.set(event.id, { controller: cancel, origin: requestInfo.origin });
+      try {
+        await requestUserApproval(
+          event,
+          requestInfo,
+          method,
+          params,
+          requireApproval,
+          cancel ? { signal: cancel.signal, onShown: () => mark('shown') } : undefined,
+        );
+        await checkMainnet();
+        mark('approved');
+        const result = await signTransactionViaRest(txBase64, accountIndex, owner, event, cancel?.signal);
+        assertCurrent();
+        mark('signature checked');
+        if (method === 'solana_signTransaction') {
+          const signedTxArray = fromBase64(result.serializedTx);
+          await checkMainnet();
+          signatureComplete(requestInfo.id);
+          mark('returned to site');
+          return signedTxArray;
+        }
 
-      signatureComplete(requestInfo.id);
-      return signedTxArray;
+        let txSignature: string;
+        if (order) {
+          const signature = extractFirstSignatureBase58(result.serializedTx);
+          if (!signature) throw createProviderRpcError(4000, 'Missing JupiterZ maker signature');
+          const key = await ensureQueryKey();
+          await checkMainnet();
+          activeOrders.delete(event.id);
+          mark('submission');
+          txSignature = await submitOnce({ ...result, signature }, key, order);
+          mark('provider acknowledged');
+          // Preserve the provider's acknowledgment across panel reloads.
+          await requestStorage
+            .updateEventById(event.id, { txid: txSignature, status: 'broadcasted' })
+            .catch(() => false);
+        } else {
+          txSignature = await broadcastTransaction(result.serializedTx);
+        }
+
+        chrome.runtime
+          .sendMessage({
+            action: 'transaction_complete',
+            eventId: requestInfo.id,
+            txHash: txSignature,
+            explorerTxLink: 'https://solscan.io/tx/',
+            networkId: SOLANA_NETWORK_ID,
+          })
+          .catch(() => {});
+        return txSignature;
+      } catch (error) {
+        mark(error instanceof AccountTxError ? 'submission unknown' : 'stopped');
+        if (order && !(error instanceof AccountTxError)) {
+          if (Date.now() >= order.expiresAt || cancel?.signal.aborted) {
+            await requestStorage
+              .updateEventById(event.id, {
+                status: 'failed',
+                error: cancel?.signal.aborted
+                  ? 'Solana approval cancelled.'
+                  : 'JupiterZ order expired. Review a new quote.',
+              })
+              .catch(() => false);
+          }
+          assertCurrent();
+        }
+        throw error;
+      } finally {
+        if (cancel) activeOrders.delete(event.id);
+      }
     }
 
     // ---- Transfer (side-panel Send flow) ----
@@ -1164,30 +1412,6 @@ export const handleSolanaRequest = async (
           txHash: txSignature,
           explorerTxLink: 'https://solscan.io/tx/',
           networkId: SOLANA_NETWORK_ID,
-        })
-        .catch(() => {});
-
-      return txSignature;
-    }
-
-    // ---- Sign and send transaction ----
-    case 'solana_signAndSendTransaction': {
-      const accountIndex = resolveSolanaAccountIndex(params, requestInfo);
-      const owner = await getSolanaAddress(accountIndex, true);
-      const { event, txBase64 } = await buildTxApprovalEvent(requestInfo, method, params, owner);
-      await requestUserApproval(event, requestInfo, method, params, requireApproval);
-      const signResult = await signTransactionViaRest(txBase64, accountIndex, owner, event);
-
-      // Broadcast via Solana RPC (vault has no broadcast endpoint)
-      const txSignature = await broadcastTransaction(signResult.serializedTx);
-
-      chrome.runtime
-        .sendMessage({
-          action: 'transaction_complete',
-          eventId: requestInfo.id,
-          txHash: txSignature,
-          explorerTxLink: 'https://solscan.io/tx/',
-          networkId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
         })
         .catch(() => {});
 

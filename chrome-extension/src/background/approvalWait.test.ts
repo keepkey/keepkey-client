@@ -105,3 +105,49 @@ it('agent decision uses the same one-use settle path and removes the listener', 
   await vi.runAllTimersAsync();
   expect(onSettle).toHaveBeenCalledTimes(1);
 });
+
+describe('Signed order deadlines', () => {
+  it.each([true, false])('expires at the UTC deadline with shown = %s', async shown => {
+    const onSettle = vi.fn();
+    const result = waitForApprovalDecision('order', { deadline: Date.now() + 5000, onSettle });
+    await vi.advanceTimersByTimeAsync(4500);
+    if (shown) send({ action: 'approval_shown', eventId: 'order' });
+    await vi.advanceTimersByTimeAsync(499);
+    expect(onSettle).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    send({ action: 'eth_sign_response', response: { eventId: 'order', decision: 'accept' } });
+    await expect(result).resolves.toEqual({ success: false, timedOut: true });
+    expect(onSettle).toHaveBeenCalledOnce();
+    expect(listeners.size).toBe(0);
+  });
+
+  it('rejects a late accept even before timers resume after suspension', async () => {
+    const deadline = Date.now() + 30;
+    const result = waitForApprovalDecision('order', { deadline });
+    vi.setSystemTime(deadline);
+    send({ action: 'eth_sign_response', response: { eventId: 'order', decision: 'accept' } });
+    await expect(result).resolves.toEqual({ success: false, timedOut: true });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it.each([true, false])('cancels an order once with an already-aborted signal = %s', async early => {
+  const controller = new AbortController();
+  const onShown = vi.fn();
+  const onSettle = vi.fn();
+  if (early) controller.abort();
+  const result = waitForApprovalDecision('cancel', {
+    deadline: Date.now() + 9000,
+    signal: controller.signal,
+    onSettle,
+    onShown,
+  });
+  for (let i = 0; i < 2; i++) send({ action: 'approval_shown', eventId: 'cancel' });
+  controller.abort();
+  send({ action: 'eth_sign_response', response: { eventId: 'cancel', decision: 'accept' } });
+  await expect(result).resolves.toEqual({ success: false });
+  expect(onShown).toHaveBeenCalledTimes(early ? 0 : 1);
+  expect(onSettle).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
