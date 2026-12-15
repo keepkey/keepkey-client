@@ -196,6 +196,7 @@ export const handleWalletRequest = async (
   params: any[],
   __KEEPKEY_WALLET: any,
   getActiveAddress: () => string,
+  fromSidePanel = false,
 ): Promise<any> => {
   const startedAt = Date.now();
   const origin = requestInfo?.siteUrl || requestInfo?.href || '';
@@ -203,11 +204,19 @@ export const handleWalletRequest = async (
   try {
     const route = () =>
       withServiceWorkerKeepAlive(() =>
-        routeWalletRequest(requestInfo, chain, method, params, __KEEPKEY_WALLET, getActiveAddress),
+        routeWalletRequest(requestInfo, chain, method, params, __KEEPKEY_WALLET, getActiveAddress, fromSidePanel),
       );
     // Key computed before routing: handlers fill nonce/gas into params.
     const result = shouldDedupe(method)
-      ? await inflightRequests.run(requestKey(requestInfo?.origin || origin, chain, method, params), route)
+      ? await inflightRequests.run(
+          requestKey(
+            fromSidePanel ? chrome.runtime.getURL('side-panel/index.html') : requestInfo?.origin || origin,
+            chain,
+            method,
+            params,
+          ),
+          route,
+        )
       : await route();
     recordProviderCall({ ts: Date.now(), origin, chain, method, params, result, durationMs: Date.now() - startedAt });
     return result;
@@ -233,6 +242,7 @@ const routeWalletRequest = async (
   params: any[],
   __KEEPKEY_WALLET: any,
   getActiveAddress: () => string,
+  fromSidePanel = false,
 ): Promise<any> => {
   const ADDRESS = getActiveAddress();
   const tag = ' | handleWalletRequest | ';
@@ -306,7 +316,15 @@ const routeWalletRequest = async (
         break;
       }
       case 'solana': {
-        return await handleSolanaRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);
+        return await handleSolanaRequest(
+          method,
+          params,
+          requestInfo,
+          ADDRESS,
+          __KEEPKEY_WALLET,
+          requireApproval,
+          fromSidePanel,
+        );
         break;
       }
       case 'tron':
@@ -379,6 +397,7 @@ const routeWalletRequest = async (
       eventId: requestInfo?.id,
       error: errorMessage,
       kind,
+      ...(kind === 'user_rejected' ? { code: (error as ProviderRpcError).code } : {}),
     });
 
     if ((error as ProviderRpcError).code && (error as ProviderRpcError).message) {

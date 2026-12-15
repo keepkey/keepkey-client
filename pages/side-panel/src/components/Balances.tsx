@@ -1,3 +1,5 @@
+import { balanceIssue } from '../approval/panelToast';
+import { IssueNotice } from '../approval/RequestIssue';
 import React, { useState, useEffect } from 'react';
 import { Flex, Box, Text, Stack } from '@chakra-ui/react';
 import { AddIcon } from '@chakra-ui/icons';
@@ -108,12 +110,7 @@ const Balances = ({ onSelectAsset, showAddBlockchain, setShowAddBlockchain }: Ba
         {sortedAssets.length === 0 ? (
           fetchError ? (
             <Flex direction="column" justifyContent="center" alignItems="center" gap={3} width="100%" minH="30vh">
-              <Text color="kk.text" fontSize="sm" fontWeight="medium">
-                Couldn’t load balances
-              </Text>
-              <Text color="kk.faint" fontSize="xs" textAlign="center" maxW="240px">
-                {fetchError}
-              </Text>
+              <IssueNotice issue={balanceIssue(fetchError)} />
               <Flex
                 align="center"
                 justify="center"

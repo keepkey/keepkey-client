@@ -7,7 +7,9 @@ import { Spinner } from '@chakra-ui/react';
 import { T, SWAP_KEYFRAMES, colorForSymbol } from './theme';
 import type { SwapAsset, UiAsset, SwapQuote, SwapHistoryRecord, SwapTrackingStatus } from './types';
 import { swapExecutionParams } from './swapExecution';
-import { fetchSwapAssets, fetchSwapQuote, executeSwap, fetchSwapStatus } from './swapApi';
+import { canRequestSolanaSwapReview } from '../../../../packages/shared/lib/utils/solanaSwap';
+import { fetchSwapAssets, fetchSwapQuote, executeSwap, fetchSwapStatus, type SwapExecutionError } from './swapApi';
+import { RequestNotice } from '../approval/RequestIssue';
 import { SwapScreen } from './SwapScreen';
 import { SwapReview } from './SwapReview';
 import { SwapHistory } from './SwapHistory';
@@ -62,7 +64,8 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState<string | null>(null);
 
-  const [execError, setExecError] = useState<string | null>(null);
+  const [quoteReload, setQuoteReload] = useState(0);
+  const [execError, setExecError] = useState<SwapExecutionError | null>(null);
   const [txid, setTxid] = useState('');
   const [submittedFrom, setSubmittedFrom] = useState<UiAsset | null>(null);
   const [submittedTo, setSubmittedTo] = useState<UiAsset | null>(null);
@@ -71,7 +74,7 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   const [status, setStatus] = useState<SwapHistoryRecord | null>(null);
   const [statusChecking, setStatusChecking] = useState(false);
   const [statusCheckedAt, setStatusCheckedAt] = useState<number | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusIssue, setStatusIssue] = useState<{ hint?: string; error?: string } | null>(null);
   const statusGeneration = useRef(0);
   const [sseLive, setSseLive] = useState(false);
 
@@ -118,25 +121,6 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadTick]);
-
-  // Map the raw load error to friendlier copy for the error screen.
-  const lowerErr = (loadError || '').toLowerCase();
-  const isConnErr =
-    lowerErr.includes('not connected') ||
-    lowerErr.includes('pair') ||
-    lowerErr.includes('connection failed') ||
-    lowerErr.includes('timed out');
-  const isNotWired = lowerErr.includes('not available') || lowerErr.includes('not wired');
-  const loadErrorTitle = isConnErr
-    ? 'Waiting for the vault'
-    : isNotWired
-      ? 'Swap not available yet'
-      : "Couldn't load swap";
-  const loadErrorHint = isConnErr
-    ? "Make sure the KeepKey desktop app is running and your device is unlocked, then retry. (It's still starting up if you just opened it.)"
-    : isNotWired
-      ? 'This version of the KeepKey desktop app doesn’t expose swaps yet. Update it, then retry.'
-      : loadError || 'Something went wrong loading swap assets.';
 
   // swap-asset caip → held amount + USD. Drives the FROM picker's "only what you
   // own" filter and per-row balance display. Keyed by the swap asset's caip so
@@ -212,6 +196,8 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
 
   // Debounced quote whenever from/to/amount change.
   useEffect(() => {
+    const seq = ++quoteSeq.current;
+    setExecError(current => (current?.kind === 'broadcast_unknown' ? current : null));
     if (!from?.caip || !to?.caip) return;
     const amt = parseFloat(amount);
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -220,7 +206,6 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       setQuoteLoading(false);
       return;
     }
-    const seq = ++quoteSeq.current;
     setQuoteLoading(true);
     setQuoteError(null);
     const handle = setTimeout(async () => {
@@ -242,7 +227,7 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       }
     }, 600);
     return () => clearTimeout(handle);
-  }, [from, to, amount]);
+  }, [from, to, amount, quoteReload]);
 
   const flip = () => {
     setFrom(to);
@@ -264,14 +249,16 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
 
   // "Review Swap" → confirmation stage (no device interaction yet).
   const goToReview = () => {
-    if (!from || !to || !quote) return;
+    if (!from || !to || !quote || execError?.kind === 'broadcast_unknown') return;
     setExecError(null);
     setScreen('review');
   };
 
   // Confirm on the review screen → headless execute (drives the device to sign).
+  const executing = useRef(false);
   const confirm = async () => {
-    if (!from || !to || !quote) return;
+    if (!from || !to || !quote || executing.current) return;
+    executing.current = true;
     setExecError(null);
     setSubmittedFrom(from);
     setSubmittedTo(to);
@@ -284,9 +271,14 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       setTxid(result.txid);
       setStatus(null);
       setScreen('submitted');
-    } catch (e: any) {
-      setExecError(e?.message || 'Swap failed');
+    } catch (e) {
+      // A failed or lost reply may already have consumed the quote.
+      // A future attempt must start with a new quote and review.
+      setQuote(null);
+      setExecError(e instanceof Error ? e : new Error('Swap failed'));
       setScreen('input');
+    } finally {
+      executing.current = false;
     }
   };
 
@@ -299,7 +291,7 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   useEffect(() => {
     statusGeneration.current++;
     setStatusChecking(false);
-    setStatusError(null);
+    setStatusIssue(null);
   }, [txid]);
 
   const checkStatus = useCallback(
@@ -314,16 +306,16 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           setStatus(rec);
           if (rec.statusCheck && !rec.statusCheck.error) {
             setStatusCheckedAt(rec.statusCheck.checkedAt);
-            setStatusError(null);
+            setStatusIssue(null);
           } else if (!isTerminal(rec.status)) {
-            setStatusError('Live status is unavailable; showing the last saved status.');
+            setStatusIssue({ hint: 'Live status is unavailable. Showing the last saved status.' });
           }
         } else {
-          setStatusError('Waiting for Desktop to register this swap.');
+          setStatusIssue({ hint: 'Waiting for Desktop to register this swap.' });
         }
       } catch (e) {
         if (generation === statusGeneration.current)
-          setStatusError(e instanceof Error ? e.message : 'Could not refresh swap status.');
+          setStatusIssue({ error: e instanceof Error ? e.message : 'Could not refresh swap status.' });
       } finally {
         if (generation === statusGeneration.current) setStatusChecking(false);
       }
@@ -386,7 +378,7 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
     setTxid('');
     setStatus(null);
     setStatusCheckedAt(null);
-    setStatusError(null);
+    setStatusIssue(null);
     setStatusChecking(false);
     setSseLive(false);
     setAmount('');
@@ -425,26 +417,9 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
             gap: 12,
             height: '100%',
             minHeight: 320,
-            padding: 28,
-            textAlign: 'center',
+            padding: 20,
           }}>
-          <div
-            style={{
-              width: 52,
-              height: 52,
-              borderRadius: '50%',
-              background: T.surface,
-              border: `1px solid ${T.line}`,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: T.faint,
-              marginBottom: 2,
-            }}>
-            <Icon d={I.shield} size={22} />
-          </div>
-          <div style={{ fontSize: 15, fontWeight: 600, color: T.text }}>{loadErrorTitle}</div>
-          <div style={{ fontSize: 12.5, color: T.dim, lineHeight: 1.5, maxWidth: 260 }}>{loadErrorHint}</div>
+          <RequestNotice error={loadError} context="load" />
           <div
             style={{
               display: 'grid',
@@ -465,39 +440,26 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       )}
 
       {screen === 'input' && from && to && (
-        <>
-          {execError && (
-            <div
-              style={{
-                margin: '10px 14px 0',
-                padding: '10px 14px',
-                borderRadius: 12,
-                background: 'rgba(224,80,80,0.08)',
-                border: `1px solid ${T.bad}`,
-                color: T.bad,
-                fontSize: 12,
-              }}>
-              {execError}
-            </div>
-          )}
-          <SwapScreen
-            T={T}
-            from={from}
-            to={to}
-            amount={amount}
-            fromBalance={fromBalance}
-            quote={quote}
-            quoteLoading={quoteLoading}
-            quoteError={quoteError}
-            onAmount={setAmount}
-            onPickFrom={() => setPickerSide('from')}
-            onPickTo={() => setPickerSide('to')}
-            onFlip={flip}
-            onBack={onClose}
-            onReview={goToReview}
-            onHistory={() => setScreen('history')}
-          />
-        </>
+        <SwapScreen
+          T={T}
+          from={from}
+          to={to}
+          amount={amount}
+          fromBalance={fromBalance}
+          quote={quote}
+          quoteLoading={quoteLoading}
+          quoteError={quoteError}
+          execError={execError}
+          onDismissError={() => setExecError(null)}
+          onRefreshQuote={() => setQuoteReload(t => t + 1)}
+          onAmount={setAmount}
+          onPickFrom={() => setPickerSide('from')}
+          onPickTo={() => setPickerSide('to')}
+          onFlip={flip}
+          onBack={onClose}
+          onReview={goToReview}
+          onHistory={() => setScreen('history')}
+        />
       )}
 
       {screen === 'input' && (!from || !to) && (
@@ -564,7 +526,9 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           <SpinningDevice scale={0.42} durationSeconds={9} label="CONFIRM" />
           <div style={{ fontSize: 14, color: T.text }}>Confirm on your KeepKey</div>
           <div style={{ fontSize: 12, color: T.faint }}>
-            Review the swap details on the device and press the button to sign.
+            {from && to && quote && canRequestSolanaSwapReview(swapExecutionParams(from, to, amount, quote))
+              ? 'Review the swap on your KeepKey. On supported routes, wait for the blockhash refresh, then hold the button to sign.'
+              : 'Review the swap details on the device and press the button to sign.'}
           </div>
         </div>
       )}
@@ -581,7 +545,8 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           status={status}
           estimatedTime={quote?.estimatedTime}
           submittedAt={submittedAt}
-          statusError={statusError}
+          statusError={statusIssue?.error}
+          statusHint={statusIssue?.hint}
           checking={statusChecking}
           checkedAt={statusCheckedAt}
           live={sseLive}

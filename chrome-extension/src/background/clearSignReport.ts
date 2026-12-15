@@ -85,7 +85,7 @@ export type ClearSignReportRequest =
     }
   | { chain: 'solana'; raw_tx: string; owner: string };
 
-async function getApiKey(): Promise<string> {
+export async function getVaultApiKey(): Promise<string> {
   const sdkKey = wallet.getSdk?.()?.getClient?.()?.getApiKey?.();
   const key = sdkKey || (await keepKeyApiKeyStorage.getApiKey());
   if (!key) throw new Error('Vault pairing token is unavailable');
@@ -111,7 +111,7 @@ function isReport(value: any): value is ClearSignReport {
 export async function getClearSignReport(request: ClearSignReportRequest): Promise<ClearSignReport> {
   const response = await fetch(`${VAULT_URL}/clearsign/report`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await getApiKey()}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await getVaultApiKey()}` },
     body: JSON.stringify(request),
     signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
   });

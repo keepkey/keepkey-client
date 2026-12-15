@@ -1,3 +1,4 @@
+import { RequestDataIssue } from '../RequestIssue';
 import { Box, Heading, IconButton, Button, Spinner } from '@chakra-ui/react';
 import ReactJson from 'react-json-view';
 import { useState } from 'react';
@@ -61,12 +62,7 @@ export default function RequestDataCard({ transaction }: any) {
             {loading ? <Spinner size="sm" /> : 'Fetch Event Data'}
           </Button>
 
-          {/* Display error if any */}
-          {error && (
-            <Box mt={2} color="red.500">
-              {error}
-            </Box>
-          )}
+          {error && <RequestDataIssue />}
 
           {/* Render the collapsible JSON viewer */}
           <Box mt={2}>

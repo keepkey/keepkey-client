@@ -1,5 +1,6 @@
 import { Box, Flex, Text, Heading } from '@chakra-ui/react';
 import { WarningIcon, InfoIcon, QuestionIcon, EditIcon, CheckCircleIcon } from '@chakra-ui/icons';
+import { isSolanaTwoStepTransfer, SolanaTransferSteps } from '../SolanaTransferSteps';
 
 /**
  * Method-label resolver. `txType` is the top-level event type (coarse —
@@ -86,6 +87,7 @@ const getMethodInfo = (txType: string, kind?: string) => {
  * Component
  */
 export default function RequestMethodCard({ transaction }: any) {
+  if (isSolanaTwoStepTransfer(transaction)) return <SolanaTransferSteps />;
   const { title, description, icon, color } = getMethodInfo(transaction.type, transaction?.unsignedTx?.kind);
 
   return (

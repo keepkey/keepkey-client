@@ -7,6 +7,8 @@ import type { SwapTheme } from './theme';
 import type { UiAsset, SwapQuote } from './types';
 import { Icon, I } from './icons';
 import { IconBtn, PrimaryBtn, TokenGlyph, fmtCrypto, networkLabelFor } from './ui';
+import { canRequestSolanaSwapReview } from '../../../../packages/shared/lib/utils/solanaSwap';
+import { swapExecutionParams } from './swapExecution';
 
 export function SwapReview({
   T,
@@ -26,6 +28,7 @@ export function SwapReview({
   onConfirm: () => void;
 }) {
   const provider = quote.swapper || quote.integration;
+  const twoStepCandidate = canRequestSolanaSwapReview(swapExecutionParams(from, to, amount, quote));
   const out = parseFloat(quote.expectedOutput) || 0;
   const inAmt = parseFloat(amount) || 0;
   const rate = inAmt > 0 ? out / inAmt : 0;
@@ -175,7 +178,11 @@ export function SwapReview({
         </div>
         <div style={{ fontSize: 12 }}>
           <div style={{ fontWeight: 600, color: T.text }}>Next: verify on your KeepKey</div>
-          <div style={{ color: T.dim, fontSize: 11 }}>You'll confirm every detail on-device before it signs.</div>
+          <div style={{ color: T.dim, fontSize: twoStepCandidate ? 12 : 11 }}>
+            {twoStepCandidate
+              ? 'On supported routes, review the swap on your KeepKey first. Desktop refreshes the Solana blockhash. Hold the device button to sign only if the amount, fee and recipient still match.'
+              : "You'll confirm every detail on-device before it signs."}
+          </div>
         </div>
       </div>
 

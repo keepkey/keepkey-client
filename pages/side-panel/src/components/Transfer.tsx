@@ -26,7 +26,8 @@ import {
 } from '@chakra-ui/react';
 import { CloseIcon } from '@chakra-ui/icons';
 import { AssetIcon } from './AssetIcon';
-import React, { useCallback, useEffect, useState } from 'react';
+import { RequestNotice } from '../approval/RequestIssue';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { NetworkIdToChain, COIN_MAP_LONG } from '@extension/shared';
 //@ts-ignore
 
@@ -40,6 +41,14 @@ const convertToHex = (amountInEther: string) => {
 
 export function Transfer(): JSX.Element {
   const toast = useToast();
+  // Once an approval has replaced the form, its outcome card owns errors.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [inputAmount, setInputAmount] = useState('');
   const [inputAmountUsd, setInputAmountUsd] = useState('');
@@ -166,16 +175,22 @@ export function Transfer(): JSX.Element {
     }
   };
 
+  const showSendIssue = useCallback(
+    (error: unknown) => {
+      if (!mounted.current) return;
+      toast({
+        id: 'send-issue',
+        duration: null,
+        render: ({ onClose }) => <RequestNotice context="send" error={error} onClose={onClose} />,
+      });
+    },
+    [toast],
+  );
+
   const handleSend = useCallback(async () => {
     try {
       if (!inputAmount || !recipient) {
-        toast({
-          title: 'Validation Error',
-          description: 'You must input both amount and recipient to send!',
-          status: 'error',
-          duration: 5000,
-          isClosable: true,
-        });
+        showSendIssue('Missing transfer details');
         return;
       }
 
@@ -232,6 +247,10 @@ export function Transfer(): JSX.Element {
       };
 
       chrome.runtime.sendMessage({ type: 'WALLET_REQUEST', requestInfo }, response => {
+        if (chrome.runtime.lastError || !response) {
+          showSendIssue('Confirmation unknown');
+          return;
+        }
         if (response.txHash) {
           // The approval card's TxidPage plays the success moment for this tx.
           toast({
@@ -242,28 +261,16 @@ export function Transfer(): JSX.Element {
             isClosable: true,
           });
         } else if (response.error) {
-          toast({
-            title: 'Transaction Error',
-            description: response.error,
-            status: 'error',
-            duration: 5000,
-            isClosable: true,
-          });
+          showSendIssue(response.error);
         }
       });
     } catch (error) {
-      toast({
-        title: 'Error',
-        description: error instanceof Error ? error.message : String(error),
-        status: 'error',
-        duration: 5000,
-        isClosable: true,
-      });
+      showSendIssue(error);
     } finally {
       setIsSubmitting(false);
       onClose();
     }
-  }, [inputAmount, recipient, memo, isMax, assetContext, toast]);
+  }, [inputAmount, recipient, memo, isMax, assetContext, toast, showSendIssue, onClose]);
 
   return (
     <>

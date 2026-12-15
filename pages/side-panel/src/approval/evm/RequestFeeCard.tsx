@@ -1,3 +1,4 @@
+import { IssueNotice } from '../RequestIssue';
 import React, { useState, useEffect, Fragment } from 'react';
 
 import {
@@ -338,15 +339,18 @@ const RequestFeeCard = ({ transaction }: any) => {
       )}
 
       {!loading && feeError && (
-        <Alert status="error" borderRadius="md" mb={2}>
-          <AlertTitle>Fee estimation failed</AlertTitle>
-          <Box>
-            <Text fontSize="sm">{feeError}</Text>
-            <Button size="sm" mt={2} onClick={getFee}>
-              Retry
-            </Button>
-          </Box>
-        </Alert>
+        <Box mb={2}>
+          <IssueNotice
+            issue={{
+              icon: 'connection',
+              title: 'Fee estimate unavailable',
+              description: 'Check the network connection and request a new estimate before approving.',
+            }}
+          />
+          <Button size="sm" mt={2} onClick={getFee}>
+            Retry
+          </Button>
+        </Box>
       )}
 
       {!loading && assetContext && (
@@ -374,7 +378,7 @@ const RequestFeeCard = ({ transaction }: any) => {
           </RadioGroup>
           {selectedFee === 'custom' && (
             <InputGroup size="md" mt={2}>
-              <InputLeftAddon children="Gwei" />
+              <InputLeftAddon>Gwei</InputLeftAddon>
               <Input
                 variant="outline"
                 value={customFee}

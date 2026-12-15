@@ -6,7 +6,7 @@
  * a missing sender.tab as "it's us".
  */
 import { describe, it, expect } from 'vitest';
-import { siteFromSender } from './senderSite';
+import { isSidePanelSender, siteFromSender } from './senderSite';
 
 const EXT = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
 
@@ -75,5 +75,25 @@ describe('siteFromSender', () => {
   it('falls back to "Unknown site" for an unparsable url with no origin', () => {
     expect(siteFromSender({ url: 'not a url' }, EXT)).toEqual({ siteUrl: 'Unknown site', origin: null });
     expect(siteFromSender({}, EXT)).toEqual({ siteUrl: 'Unknown site', origin: null });
+  });
+});
+
+describe('two-step request boundary', () => {
+  const id = 'fake-extension-id';
+  const origin = 'chrome-extension://' + id;
+  const panel = { id, origin, url: origin + '/side-panel/index.html?flow=send#review' };
+  it('recognizes the installed side panel only', () => {
+    expect(isSidePanelSender(panel, id)).toBe(true);
+    for (const sender of [
+      {},
+      { ...panel, id: 'other' },
+      { ...panel, origin: undefined },
+      { ...panel, origin: 'null' },
+      { ...panel, url: 'https://example.test/#' + panel.url },
+      { ...panel, url: origin + '/popup/index.html' },
+      { ...panel, url: origin + '/side-panel/index.html.evil' },
+      { ...panel, origin: 'https://example.test' },
+    ])
+      expect(isSidePanelSender(sender, id)).toBe(false);
   });
 });

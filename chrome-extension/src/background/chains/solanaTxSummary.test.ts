@@ -1,13 +1,11 @@
 /**
- * The approval card's only readable view of a Solana transaction before the
- * device (which shows nothing but "Sign unverified Solana transaction?" for an
- * app program). A wrong decode here misleads the user, so every branch is
- * pinned — including a real dApp transaction captured live (SoltoshiDICE
+ * Independent BEX decoding for the approval card. Includes a real
+ * dApp transaction captured live (SoltoshiDICE
  * blackjack "Approve & take seat": 0.002 SOL to a session key + an opaque
  * program call that grants a SDICE allowance).
  */
 import { describe, it, expect } from 'vitest';
-import { base58, lamportsToSol, summarizeSolanaTx } from './solanaTxSummary';
+import { base58, lamportsToSol, parseSolanaWire, summarizeSolanaTx } from './solanaTxSummary';
 
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const unb58 = (s: string): Uint8Array => {
@@ -33,6 +31,8 @@ const OTHER = 'BqtZ8PRQywD9Z5xXeB5112wtPG3xtj7TqF56hroicGjX';
 const SYSTEM = '11111111111111111111111111111111';
 const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const CB = 'ComputeBudget111111111111111111111111111111';
+const ATA = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+const RECENT = 'SysvarRecentB1ockHashes11111111111111111111';
 const APP = 'CuTLp7pDmNGkFgi4aoh8Ef1YSjc2BzECQRLzYqaoVWBR';
 
 /** Minimal wire-format builder: 1 signer, given keys, instructions [programIdx, accountIdxs, data]. */
@@ -51,6 +51,70 @@ function tx(keys: string[], ixs: Array<[number, number[], number[]]>, opts: { v0
   return Uint8Array.from(b);
 }
 
+describe('parseSolanaWire', () => {
+  const valid = tx([ME, SYSTEM], [[1, [0, 2], [...u32(2), ...u64(1n)]]], { v0: true, luts: 1 });
+
+  it('accepts a canonical two-byte length and consumes both writable and read-only slots', () => {
+    const raw = Uint8Array.from([...valid.subarray(0, -1), 0x80, 1, ...Array.from({ length: 128 }, (_, i) => i + 6)]);
+    const parsed = parseSolanaWire(raw);
+    expect(parsed.messageOffset).toBe(65);
+    expect(parsed.signers).toEqual([ME]);
+    expect(parsed.lookupAccounts).toBe(129);
+    expect(summarizeSolanaTx(parsed, ME)).toEqual(summarizeSolanaTx(raw, ME));
+  });
+
+  it('rejects truncated, overlong or overflowing compact lengths and leftover bytes', () => {
+    for (const prefix of [
+      [0x81, 0],
+      [0x81, 0x80, 0],
+      [0xff, 0xff, 4],
+      [0x80, 0x80, 0x80, 1],
+    ]) {
+      expect(() => parseSolanaWire(Uint8Array.from([...prefix, ...valid.subarray(1)]))).toThrow(/length prefix/);
+    }
+    expect(() => parseSolanaWire(Uint8Array.of(0x80))).toThrow(/truncated/);
+    for (let cut = 0; cut < valid.length; cut++) expect(() => parseSolanaWire(valid.subarray(0, cut))).toThrow();
+    for (const raw of [valid, tx([ME], [])]) {
+      expect(() => parseSolanaWire(Uint8Array.from([...raw, 0]))).toThrow(/trailing/);
+    }
+  });
+
+  it('rejects unsupported versions, missing signatures and invalid account partitions', () => {
+    for (const [offset, value] of [
+      [0, 0],
+      [65, 0x81],
+      [66, 2],
+      [67, 1],
+      [68, 2],
+      [69, 0],
+    ]) {
+      const bad = valid.slice();
+      bad[offset] = value;
+      expect(() => parseSolanaWire(bad)).toThrow();
+    }
+    expect(() => parseSolanaWire(tx([ME, ME], []))).toThrow(/duplicate/);
+    expect(() => parseSolanaWire(new Uint8Array(1233))).toThrow(/packet size/);
+  });
+
+  it('bounds program indices by static keys and account indices by expanded keys', () => {
+    const v0 = { v0: true, luts: 1 };
+    for (const program of [0, 2]) {
+      expect(() => parseSolanaWire(tx([ME, APP], [[program, [0], []]], v0))).toThrow(/program index/);
+    }
+    expect(() => parseSolanaWire(tx([ME, APP], [[1, [3], []]], v0))).toThrow(/account index/);
+    expect(() => parseSolanaWire(tx([ME, APP], [[1, [2], []]]))).toThrow(/account index/);
+  });
+
+  it('rejects repeated, empty and oversized lookups', () => {
+    const duplicate = Uint8Array.from([...valid.subarray(0, -1), 1, 5]);
+    const empty = Uint8Array.from([...valid.subarray(0, -3), 0, 0]);
+    const large = Uint8Array.from([...valid.subarray(0, -3), 0xff, 1, ...Array.from({ length: 255 }, (_, i) => i), 0]);
+    expect(() => parseSolanaWire(duplicate)).toThrow(/duplicate/);
+    expect(() => parseSolanaWire(empty)).toThrow(/empty/);
+    expect(() => parseSolanaWire(large)).toThrow(/too many/);
+  });
+});
+
 describe('summarizeSolanaTx', () => {
   it('decodes the live SoltoshiDICE sit-down: SOL to the session key + opaque app code', () => {
     const raw = Uint8Array.from(
@@ -62,7 +126,11 @@ describe('summarizeSolanaTx', () => {
     const s = summarizeSolanaTx(raw, ME);
     expect(s.version).toBe('legacy');
     expect(s.feePayer).toBe(ME);
-    expect(s.instructions.map(i => i.title)).toEqual(['Set compute limit', 'Send SOL', 'App code KeepKey can’t read']);
+    expect(s.instructions.map(i => i.title)).toEqual([
+      'Set compute limit',
+      'Send SOL',
+      'App instruction with unverified effects',
+    ]);
     expect(s.instructions[1].fields).toContainEqual({ label: 'Amount', value: '0.002 SOL' });
     expect(s.instructions[1].fields).toContainEqual({ label: 'To', value: OTHER });
     expect(s.instructions[2].program).toBe(APP);
@@ -70,6 +138,79 @@ describe('summarizeSolanaTx', () => {
     expect(s.warnings[0].code).toBe('UNKNOWN_PROGRAM');
     expect(s.warnings[0].severity).toBe('danger');
     expect(s.warnings[0].text).toContain(APP);
+    expect(s.warnings[0].text).toContain('cannot verify all effects');
+  });
+
+  it('discloses nonce account and authority without masking an unknown instruction', () => {
+    const s = summarizeSolanaTx(
+      tx(
+        [ME, OTHER, RECENT, SYSTEM, APP],
+        [
+          [3, [1, 2, 0], u32(4)],
+          [4, [0], []],
+        ],
+      ),
+      ME,
+    );
+    expect(s.instructions[0]).toMatchObject({
+      title: 'Advance durable nonce',
+      fields: [
+        { label: 'Nonce account', value: OTHER },
+        { label: 'Authority', value: ME },
+      ],
+    });
+    expect(s.warnings.map(w => w.code)).toEqual(['UNKNOWN_PROGRAM', 'ADVANCE_NONCE']);
+    expect(s.warnings[1].text).toContain('until the nonce advances');
+  });
+
+  it('warns about a different authority and does not imply a later advance extends this signature', () => {
+    const s = summarizeSolanaTx(
+      tx(
+        [OTHER, ME, RECENT, SYSTEM, CB],
+        [
+          [4, [], [2, ...u32(100)]],
+          [3, [1, 2, 0], u32(4)],
+        ],
+      ),
+      ME,
+    );
+    expect(s.warnings[0]).toMatchObject({ severity: 'danger', code: 'ADVANCE_NONCE' });
+    expect(s.warnings[0].text).toContain('invalidate other signed transactions');
+    expect(s.warnings[0].text).toContain(OTHER);
+  });
+
+  it('does not claim a durable nonce when the sysvar or authority is inconsistent', () => {
+    for (const accounts of [
+      [1, 0, 0],
+      [1, 2, 1],
+    ]) {
+      const s = summarizeSolanaTx(tx([ME, OTHER, RECENT, SYSTEM], [[3, accounts, u32(4)]]), ME);
+      expect(s.warnings.map(w => w.code)).toEqual(['UNKNOWN_PROGRAM']);
+    }
+  });
+
+  it('keeps malformed instruction layouts opaque instead of inventing amounts or missing addresses', () => {
+    const cases: Array<[string, number[], number[]]> = [
+      [SYSTEM, [0, 1], []],
+      [SYSTEM, [0, 1], [...u32(2), 1]],
+      [SYSTEM, [0], [...u32(2), ...u64(9n)]],
+      [SYSTEM, [0, 1], u32(4)],
+      [TOKEN, [1, 1, 0], [4, 1]],
+      [TOKEN, [1, 1, 0], [12, ...u64(1n), 6]],
+      [TOKEN, [1, 1, 1, 0], [13, ...u64(1n)]],
+      [TOKEN, [1, 0], [6, 1, 1]],
+      [CB, [], [2]],
+      [CB, [], [3, ...u64(1n), 0]],
+      [ATA, [0, 1], [1]],
+    ];
+    for (const [program, accounts, data] of cases) {
+      const s = summarizeSolanaTx(tx([ME, OTHER, program], [[2, accounts, data]]), ME);
+      expect(s.instructions[0].known).toBe(false);
+      expect(s.warnings.map(w => w.code)).toEqual(['UNKNOWN_PROGRAM']);
+      expect(s.solOutLamports).toBe('0');
+      expect(s.priorityFeeLamports).toBeNull();
+      expect(JSON.stringify(s)).not.toMatch(/undefined|NaN/);
+    }
   });
 
   it('counts only SOL leaving the signer', () => {
