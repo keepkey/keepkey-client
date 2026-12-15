@@ -2,6 +2,8 @@
 
 **2026-12-14 · Proposed hardware requirement · Firmware owns the review. Desktop and BEX own integration and timing.**
 
+**For the implemented two-step flow, start with the [firmware build and device QA handoff](firmware-solana-two-step-20261215.md).** This document describes the separate screen-count goal.
+
 Target **one or two physical KeepKey screens and one deliberate hold per swap signature**, including the final confirmation. Apply the target across chains, whether the swap starts in Desktop or a browser. Start with Uniswap on Solana through Jupiter. Count every required page, including warnings, fees and pagination. Report every route that misses the target and why.
 
 The [Solana compact review and delayed signing proposal](solana-compact-review-proposal.md) separates a firmware UI change from a new device protocol. Start on current hardware. [Offline reference tests](../../chrome-extension/src/background/chains/solanaSwapReview.test.ts) cover the public Jupiter example, a synthetic verified value flow, and the blockhash boundary. The [Vault handoff](vault-solana-swap-review.md) covers the local BEX checks and remaining Desktop work. The local firmware feature branch implements a two-step exchange for eligible Desktop transactions. It retains the existing review pages. The compact screen design below remains a separate goal.
