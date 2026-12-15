@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { base58 } from '@scure/base';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleSolanaRequest, resetSolanaState } from './solanaHandler';
+import { solanaRejectionResponse } from './solanaVaultResponse';
+import { toProviderError } from '../../injected/provider-error';
+import { failedEventPatch, initialApprovalView } from '@extension/shared';
 
 const mocks = vi.hoisted(() => ({
   addEvent: vi.fn(),
@@ -76,8 +79,10 @@ beforeEach(() => {
           return Response.json(decode(body));
         case '/clearsign/report':
           return Response.json(preview(body));
-        case '/solana/sign-transaction':
-          return Response.json(sign(body));
+        case '/solana/sign-transaction': {
+          const response = await sign(body);
+          return response instanceof Response ? response : Response.json(response);
+        }
         case '/api/v1/broadcast':
           return Response.json(broadcast(body));
         default:
@@ -105,6 +110,64 @@ describe('Solana dApp signing', () => {
       clearSignReport: report,
     });
     expect(mocks.signatureComplete).toHaveBeenCalledWith('qa');
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each([signOnly, send])(
+    'reports Desktop rejection cleanly for %s without returning or submitting bytes',
+    async method => {
+      sign.mockReturnValue(Response.json({ error: 'Signing rejected by user' }, { status: 403 }));
+      const error = await handle(method).catch(failure => failure);
+      expect(error).toMatchObject({
+        code: 4001,
+        kind: 'user_rejected',
+        message: 'Signing request declined.',
+      });
+      const reply = solanaRejectionResponse(error, false);
+      expect(toProviderError(reply?.error)).toMatchObject({ code: 4001, message: error.message });
+      expect(solanaRejectionResponse(error, true)).toEqual({ error: error.message });
+      const event = { id: 'qa', status: 'approved' };
+      const patch = failedEventPatch(event, error.message, error.kind);
+      expect(initialApprovalView({ ...event, ...patch })).toMatchObject({
+        mode: 'failed',
+        errorKind: 'user_rejected',
+        error: error.message,
+      });
+      expect(sign).toHaveBeenCalledOnce();
+      expect(mocks.signatureComplete).not.toHaveBeenCalled();
+      expect(broadcast).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [401, { error: 'Signing rejected by user' }, 4100],
+    [403, { error: 'Host not allowed' }, 4100],
+    [403, { error: 'One-shot blind-signing consent required' }, 4100],
+    [403, { error: 'Signing rejected by user', code: 'POLICY_DENIED' }, 4100],
+    [403, { error: 'Signing rejected by user', code: 'APPROVAL_TIMEOUT' }, -32603],
+    [500, { error: 'Action cancelled', code: 4 }, -32603],
+    [501, { error: 'Unsupported firmware' }, 4200],
+  ] as const)('keeps non-rejections distinct and redacts Desktop payloads %#', async (status, error, code) => {
+    sign.mockReturnValue(Response.json({ ...error, raw_tx: 'private' }, { status }));
+    const result = await handle(send).catch(failure => failure);
+    expect(result).toMatchObject({ code });
+    expect(result.kind).not.toBe('user_rejected');
+    expect(solanaRejectionResponse(result, false)).toBeUndefined();
+    expect(result.message).not.toMatch(/private|raw_tx|Signing rejected by user/);
+    expect(sign).toHaveBeenCalledOnce();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['TimeoutError', 'timeout'],
+    ['TypeError', undefined],
+  ])('keeps a lost signing reply distinct from rejection (%s)', async (name, kind) => {
+    sign.mockRejectedValue(Object.assign(new Error('private'), { name }));
+    const failure = await handle(send).catch(error => error);
+    expect(failure).toMatchObject({ code: -32603 });
+    expect(failure.kind).toBe(kind);
+    expect(failure.message).not.toContain('private');
+    expect(sign).toHaveBeenCalledOnce();
     expect(broadcast).not.toHaveBeenCalled();
   });
 

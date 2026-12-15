@@ -1,3 +1,4 @@
+import { IssueNotice } from '../RequestIssue';
 import { useState, useEffect } from 'react';
 import { Box, Divider, Flex, Table, Tbody, Tr, Td, Badge, Avatar, IconButton, Text, Tooltip } from '@chakra-ui/react';
 import { CopyIcon, CheckIcon } from '@chakra-ui/icons';
@@ -337,14 +338,13 @@ export default function RequestDetailsCard({ transaction }: any) {
       <div>
         <Flex direction="column" mb={4}>
           {decodeError && (
-            <Box mb={3} p={3} borderWidth="1px" borderColor="red.500" borderRadius="md" bg="red.900">
-              <Text fontWeight="bold" color="red.200">
-                Vault could not decode this transaction. Reject it if you cannot verify the effects.
-              </Text>
-              <Text fontSize="xs" color="red.200" mt={1} wordBreak="break-all">
-                {decodeError}
-              </Text>
-            </Box>
+            <IssueNotice
+              issue={{
+                icon: 'failed',
+                title: 'Unable to verify this request',
+                description: 'Vault could not decode this transaction. Reject it if you cannot verify the effects.',
+              }}
+            />
           )}
           {!decodeError && blind && (
             <Box mb={3} p={3} borderWidth="1px" borderColor="orange.400" borderRadius="md">

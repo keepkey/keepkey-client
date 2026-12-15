@@ -1,3 +1,4 @@
+import { IssueNotice } from './RequestIssue';
 import React from 'react';
 import { Box, Collapse, Flex, Stack, Text, useDisclosure } from '@chakra-ui/react';
 import { decodedRows, isRiskFinding, tidy } from './clearSignFormat';
@@ -35,17 +36,14 @@ export default function ClearSignReportCard({ report, error }: { report?: any; e
   if (!report && !error) return null;
   if (!report) {
     return (
-      <Surface edge="warn">
-        <Text fontSize="13.5px" fontWeight={600} color={tokens.text}>
-          Human-readable review unavailable
-        </Text>
-        <Muted marginTop="2px">Vault could not produce its ClearSign report. Review the raw request carefully.</Muted>
-        {error && (
-          <Text fontFamily={fonts.mono} fontSize="11px" color={tokens.faint} marginTop="6px" wordBreak="break-word">
-            {error}
-          </Text>
-        )}
-      </Surface>
+      <IssueNotice
+        issue={{
+          icon: 'blocked',
+          title: 'Human-readable review unavailable',
+          description:
+            'KeepKey Desktop couldn’t produce a ClearSign report. Reject this request if you can’t verify what will change.',
+        }}
+      />
     );
   }
 

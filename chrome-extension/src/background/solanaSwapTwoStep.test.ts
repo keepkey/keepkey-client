@@ -6,6 +6,9 @@ import { handleSwapMessage } from './swapHandler';
 import { swapExecutionParams } from '../../../pages/side-panel/src/swap/swapExecution';
 import type { UiAsset, SwapQuote } from '../../../pages/side-panel/src/swap/types';
 import { SwapReview } from '../../../pages/side-panel/src/swap/SwapReview';
+import { SwapScreen } from '../../../pages/side-panel/src/swap/SwapScreen';
+import { SwapProgress } from '../../../pages/side-panel/src/swap/SwapProgress';
+import { executeSwap, fetchSwapHistory, SwapExecutionError } from '../../../pages/side-panel/src/swap/swapApi';
 import { T } from '../../../pages/side-panel/src/swap/theme';
 import RequestMethodCard from '../../../pages/side-panel/src/approval/other/RequestMethodCard';
 import { renderRequestDetails } from '../../../pages/side-panel/src/approval/other/RequestDetailsCard.render';
@@ -100,7 +103,9 @@ describe('built-in Solana swap execution', () => {
 
   it.each([401, 423, 500, 200])('does not start execution after an invalid support response (%s)', async status => {
     const { paths } = responses(Response.json({ ...support, network: 'wrong' }, { status }));
-    expect((await execute()).ok).toBe(false);
+    const result = await execute();
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBeUndefined();
     expect(paths).toEqual(['/solana/two-step']);
   });
 
@@ -115,6 +120,140 @@ describe('built-in Solana swap execution', () => {
     const { paths } = responses(Response.json(support), result);
     expect((await execute()).ok).toBe(false);
     expect(paths).toEqual(['/solana/two-step', twoStep]);
+  });
+});
+
+describe('native swap errors', () => {
+  it.each([true, false])('preserves uncertain submission after a lost reply, two-step %s', async available => {
+    const { paths } = responses(Response.json({ ...support, available }), new Error('connection lost'));
+    expect(await execute()).toMatchObject({ ok: false, kind: 'broadcast_unknown' });
+    expect(paths).toEqual(['/solana/two-step', available ? twoStep : legacy]);
+  });
+
+  it.each([
+    [403, 'Signing rejected by user', 'user_rejected'],
+    [403, 'User cancelled signing on device', 'user_rejected'],
+    [403, 'Forbidden', undefined],
+    [409, 'Swap quote rejected', undefined],
+    [
+      502,
+      'Solana submission could not be confirmed. Check transaction history before starting another swap.',
+      'broadcast_unknown',
+    ],
+  ] as const)('classifies %s %s', async (status, message, expected) => {
+    responses(Response.json(support), Response.json({ error: 'Swap API error', details: message }, { status }));
+    expect((await execute()).kind).toBe(expected);
+  });
+
+  it.each([undefined, { ok: true, data: {} }, { ok: false, status: 0, kind: 'broadcast_unknown' }])(
+    'reports a missing transaction ID or lost worker response once %#',
+    async response => {
+      const sendMessage = vi.fn((_msg, respond) => respond(response));
+      vi.stubGlobal('chrome', { runtime: { sendMessage } });
+      await expect(executeSwap(params)).rejects.toMatchObject({ kind: 'broadcast_unknown' });
+      expect(sendMessage).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('distinguishes unavailable history from an empty record set', async () => {
+    const sendMessage = vi
+      .fn()
+      .mockImplementationOnce((_msg, respond) => respond({ ok: false, status: 503 }))
+      .mockImplementationOnce((_msg, respond) => respond({ ok: true, data: { entries: [] } }));
+    vi.stubGlobal('chrome', { runtime: { sendMessage } });
+    await expect(fetchSwapHistory()).rejects.toThrow();
+    expect(await fetchSwapHistory()).toEqual([]);
+  });
+
+  const issue = 'Server error {"url":"https://unsafe.invalid/secret"}';
+  const screen = (execError: SwapExecutionError | null, quoteError: string | null = null) =>
+    renderToStaticMarkup(
+      createElement(SwapScreen, {
+        T,
+        from,
+        to,
+        amount: '0.1',
+        quote: null,
+        quoteLoading: false,
+        quoteError,
+        execError,
+        onAmount: vi.fn(),
+        onPickFrom: vi.fn(),
+        onPickTo: vi.fn(),
+        onFlip: vi.fn(),
+        onDismissError: vi.fn(),
+        onHistory: vi.fn(),
+        onReview: vi.fn(),
+        onBack: vi.fn(),
+        onRefreshQuote: vi.fn(),
+      }),
+    );
+  it('directs an uncertain swap to history instead of another attempt', () => {
+    const html = screen(new SwapExecutionError(issue, 'broadcast_unknown'));
+    expect(html).toContain('Confirmation unknown');
+    expect(html).toContain('View swap history');
+    expect(html).not.toMatch(/unsafe.invalid|Review Swap|Get a new quote/);
+  });
+  it.each([
+    [true, 408, ''],
+    [true, 504, 'gateway timeout'],
+    [false, 502, '{"error":'],
+    [false, 502, JSON.stringify({ error: 'Swap API error', details: 'RPC timeout' })],
+    [false, 503, 'service unavailable'],
+    [true, 500, ''],
+  ] as const)(
+    'keeps ambiguous execution errors on the history path (two-step %s, HTTP %s)',
+    async (available, status, body) => {
+      const { paths } = responses(Response.json({ ...support, available }), new Response(body, { status }));
+      const result = await execute();
+      expect(result).toMatchObject({ ok: false, status, kind: 'broadcast_unknown' });
+      expect(paths).toEqual(['/solana/two-step', available ? twoStep : legacy]);
+      const html = screen(new SwapExecutionError(result.error!, result.kind));
+      expect(html).toContain('View swap history');
+      expect(html).not.toMatch(/Review Swap|Get a new quote/);
+    },
+  );
+  it('keeps a known unavailable route distinct from a lost submission', async () => {
+    responses(
+      Response.json(support),
+      Response.json({ error: 'Local Solana swap review unavailable' }, { status: 503 }),
+    );
+    const result = await execute();
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBeUndefined();
+  });
+  it('does not treat a quote timeout as a submission', async () => {
+    const { paths } = responses(Response.json(support), new Response('', { status: 504 }));
+    const result = await handleSwapMessage({ action: 'quote', params: { fromAddress: 'from', toAddress: 'to' } }, []);
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBeUndefined();
+    expect(paths).toEqual(['/api/v2/swap/quote']);
+  });
+  it('offers fresh quotes without exposing provider text or reusing the previous quote', () => {
+    for (const html of [screen(null, issue), screen(new SwapExecutionError(issue, 'user_rejected'))]) {
+      expect(html).toContain('Get a new quote');
+      expect(html).not.toMatch(/unsafe.invalid|Review Swap/);
+    }
+  });
+  it.each(['pending', 'refunded', 'failed'] as const)('keeps the %s status while hiding raw provider text', status => {
+    const html = renderToStaticMarkup(
+      createElement(SwapProgress, {
+        T,
+        from,
+        to,
+        fromAmount: '0.1',
+        expectedOutput: quote.expectedOutput,
+        txid,
+        statusError: issue,
+        status: { status, txid, refundReason: issue },
+        onRefresh: vi.fn(),
+        onNewSwap: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(html).not.toContain('unsafe.invalid');
+    expect(html).toContain(status === 'pending' ? 'Refresh' : status === 'failed' ? 'Swap Failed' : 'Swap Refunded');
+    if (status !== 'pending') expect(html).not.toContain('Confirmation unknown');
   });
 });
 

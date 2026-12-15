@@ -63,6 +63,7 @@ import { getChainInfo, getColorForCaip } from './chains/registry';
 import { chainIdMatchesNetwork } from './chains/providerGuard';
 import { withRpcFailoverByNetworkId } from './chains/rpcFailover';
 import { EVM_TESTNETS, SOLANA_DEVNET, ALL_TESTNET_NETWORK_IDS } from './testnetPresets';
+import { solanaRejectionResponse } from './chains/solanaVaultResponse';
 import { formatUserError, createVaultRequiredError, pickEvmAddress } from './utils';
 import { partitionSpamTokens, getTokenVisibilityMap, setTokenVisibility } from './spamFilter';
 import { ensureQueryKey } from './pioneerKey';
@@ -1337,6 +1338,12 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
               );
               sendResponse({ result });
             } catch (error) {
+              const rejection =
+                chain === 'solana' && solanaRejectionResponse(error, isSidePanelSender(sender, chrome.runtime.id));
+              if (rejection) {
+                sendResponse(rejection);
+                break;
+              }
               console.log(
                 `[HANDOFF] BEX → content script (${chain}/${method}) ERROR\n  params=${JSON.stringify(params)}\n  error=`,
                 error,

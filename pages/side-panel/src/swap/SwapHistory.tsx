@@ -1,6 +1,5 @@
 // SwapHistory — past swaps from the vault tracker DB (GET /api/v1/swaps).
-// Read-only list; tapping a row could re-open tracking later. Degrades to an
-// empty state when the endpoint is unavailable or the wallet has no swaps.
+// An unavailable tracker must not look like an empty history after submission.
 import React, { useEffect, useState } from 'react';
 import { Spinner } from '@chakra-ui/react';
 import type { SwapTheme } from './theme';
@@ -8,6 +7,7 @@ import type { SwapHistoryRecord } from './types';
 import { fetchSwapHistory } from './swapApi';
 import { Icon, I } from './icons';
 import { IconBtn } from './ui';
+import { RequestNotice } from '../approval/RequestIssue';
 
 const STATUS_COLOR = (T: SwapTheme, s: string) =>
   s === 'completed' || s === 'output_confirmed' ? T.good : s === 'failed' || s === 'refunded' ? T.bad : T.warn;
@@ -26,15 +26,19 @@ const STATUS_TEXT: Record<string, string> = {
 
 export function SwapHistory({ T, onBack }: { T: SwapTheme; onBack: () => void }) {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [rows, setRows] = useState<SwapHistoryRecord[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const list = await fetchSwapHistory({ limit: 50 });
-      if (!cancelled) {
-        setRows(list);
-        setLoading(false);
+      try {
+        const list = await fetchSwapHistory({ limit: 50 });
+        if (!cancelled) setRows(list);
+      } catch {
+        if (!cancelled) setLoadError(true);
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     })();
     return () => {
@@ -63,9 +67,11 @@ export function SwapHistory({ T, onBack }: { T: SwapTheme; onBack: () => void })
           <Spinner color="kk.accent" />
           <div style={{ fontSize: 12, color: T.faint }}>Loading history…</div>
         </div>
+      ) : loadError ? (
+        <RequestNotice error="Could not load swap history." context="status" />
       ) : rows.length === 0 ? (
         <div style={{ textAlign: 'center', color: T.faint, fontSize: 13, paddingTop: 60 }}>
-          No swaps yet. Completed swaps will show up here.
+          No swaps recorded yet. Recent submissions may take a moment to appear.
         </div>
       ) : (
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -93,7 +99,7 @@ export function SwapHistory({ T, onBack }: { T: SwapTheme; onBack: () => void })
                       color: STATUS_COLOR(T, r.status),
                       background: T.chip,
                     }}>
-                    {STATUS_TEXT[r.status] || r.status}
+                    {STATUS_TEXT[r.status] || 'Status unavailable'}
                   </span>
                 </div>
                 <div

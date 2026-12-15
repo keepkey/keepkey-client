@@ -1,3 +1,4 @@
+import { IssueNotice } from '../RequestIssue';
 import { Box, Flex, Text } from '@chakra-ui/react';
 import { tokens, fonts } from '../../styles/tokens';
 
@@ -69,7 +70,6 @@ function JupiterQuote({ preview: p, count }: { preview: Preview; count: number }
 
 export default function SolanaTxDetails({
   summary,
-  error,
   vault,
   preview,
 }: {
@@ -80,14 +80,13 @@ export default function SolanaTxDetails({
 }) {
   if (!summary) {
     return (
-      <Box p={3} borderWidth="1px" borderColor={tokens.bad} borderRadius="md" mb={4}>
-        <Text fontWeight={600} color={tokens.bad}>
-          KeepKey could not read this transaction
-        </Text>
-        <Text fontSize="sm" color={tokens.text}>
-          {error || 'No decoded summary is available.'} Reject this request.
-        </Text>
-      </Box>
+      <IssueNotice
+        issue={{
+          icon: 'failed',
+          title: 'KeepKey could not read this transaction',
+          description: 'No decoded summary is available. Reject this request.',
+        }}
+      />
     );
   }
 

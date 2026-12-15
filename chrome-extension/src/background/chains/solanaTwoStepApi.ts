@@ -1,3 +1,4 @@
+import { readSolanaVaultResponse, solanaConnectionError } from './solanaVaultResponse';
 import { base64 } from '@scure/base';
 import { SIGNING_TIMEOUT_MS } from '../../signingTimeouts';
 import { getVaultApiKey, type ClearSignReport } from '../clearSignReport';
@@ -15,13 +16,11 @@ async function request(path: string, body?: object, timeout = 30_000) {
     redirect: 'error',
     ...(body ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(timeout),
+  }).catch(error => {
+    throw solanaConnectionError(error);
   });
   if (!body && response.status === 404) return { version: 1, available: false };
-  if (!response.ok) {
-    if (response.status === 403) throw new Error('Desktop declined the Solana request.');
-    throw new Error(`Desktop could not complete two-step Solana review (HTTP ${response.status}).`);
-  }
-  const data = await response.json();
+  const data = await readSolanaVaultResponse(response, path === '/solana/sign-transfer-two-step');
   if (data?.version !== 1) throw new Error('Unsupported Solana review response from Desktop.');
   return data;
 }

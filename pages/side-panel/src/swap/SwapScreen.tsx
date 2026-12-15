@@ -6,6 +6,8 @@ import type { UiAsset, SwapQuote } from './types';
 import { Icon, I } from './icons';
 import { TokenButton, PrimaryBtn, IconBtn, fmtCrypto } from './ui';
 import { fonts } from '../styles/tokens';
+import { RequestNotice } from '../approval/RequestIssue';
+import type { SwapExecutionError } from './swapApi';
 
 export function SwapScreen({
   T,
@@ -16,6 +18,9 @@ export function SwapScreen({
   quote,
   quoteLoading,
   quoteError,
+  execError,
+  onDismissError,
+  onRefreshQuote,
   onAmount,
   onPickFrom,
   onPickTo,
@@ -32,6 +37,9 @@ export function SwapScreen({
   quote: SwapQuote | null;
   quoteLoading: boolean;
   quoteError: string | null;
+  execError: SwapExecutionError | null;
+  onDismissError: () => void;
+  onRefreshQuote: () => void;
   onAmount: (v: string) => void;
   onPickFrom: () => void;
   onPickTo: () => void;
@@ -44,7 +52,9 @@ export function SwapScreen({
   const provider = quote?.swapper || quote?.integration;
   const out = quote ? parseFloat(quote.expectedOutput) : 0;
   const rate = quote && parseFloat(amount) > 0 ? out / parseFloat(amount) : 0;
-  const canReview = !!quote && !quoteLoading && !quoteError && parseFloat(amount) > 0;
+  const uncertain = execError?.kind === 'broadcast_unknown';
+  const validAmount = Number.isFinite(parseFloat(amount)) && parseFloat(amount) > 0;
+  const canReview = !uncertain && !!quote && !quoteLoading && !quoteError && validAmount;
 
   return (
     <div
@@ -83,6 +93,12 @@ export function SwapScreen({
           </div>
         )}
       </div>
+
+      {execError && (
+        <div style={{ marginBottom: 12 }}>
+          <RequestNotice context="swap" error={execError} kind={execError.kind} onClose={onDismissError} />
+        </div>
+      )}
 
       <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {/* You pay */}
@@ -206,17 +222,8 @@ export function SwapScreen({
 
       {/* Route / errors */}
       {quoteError ? (
-        <div
-          style={{
-            marginTop: 10,
-            padding: '10px 14px',
-            borderRadius: 12,
-            background: 'rgba(224,80,80,0.08)',
-            border: `1px solid ${T.bad}`,
-            color: T.bad,
-            fontSize: 12,
-          }}>
-          {quoteError}
+        <div style={{ marginTop: 10 }}>
+          <RequestNotice error={quoteError} context="quote" />
         </div>
       ) : quote ? (
         <div
@@ -294,9 +301,19 @@ export function SwapScreen({
         <span>Cross-chain swap is signed on your KeepKey device.</span>
       </div>
 
-      <PrimaryBtn T={T} onClick={onReview} icon={<Icon d={I.swap} size={14} />} disabled={!canReview}>
-        {quoteLoading ? 'Getting quote…' : 'Review Swap'}
-      </PrimaryBtn>
+      {uncertain && onHistory ? (
+        <PrimaryBtn T={T} onClick={onHistory} icon={<Icon d={I.clock} size={14} />}>
+          View swap history
+        </PrimaryBtn>
+      ) : !quote && !quoteLoading && validAmount ? (
+        <PrimaryBtn T={T} onClick={onRefreshQuote} icon={<Icon d={I.refresh} size={14} />}>
+          Get a new quote
+        </PrimaryBtn>
+      ) : (
+        <PrimaryBtn T={T} onClick={onReview} icon={<Icon d={I.swap} size={14} />} disabled={!canReview}>
+          {quoteLoading ? 'Getting quote…' : 'Review Swap'}
+        </PrimaryBtn>
+      )}
     </div>
   );
 }

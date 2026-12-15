@@ -1,5 +1,6 @@
 import { buildViaDesktop } from './buildViaDesktop';
-import { readFromVault, VAULT_LOCKED_MESSAGE } from '../vaultDeviceAccess';
+import { readFromVault } from '../vaultDeviceAccess';
+import { readSolanaVaultResponse, solanaConnectionError } from './solanaVaultResponse';
 import { SIGNING_TIMEOUT_MS } from '../../signingTimeouts';
 import { requestStorage, accountsByNetworkStorage, assetContextStorage } from '@extension/storage';
 import { SOLANA_DEVNET } from '../testnetPresets';
@@ -508,20 +509,10 @@ async function signTransactionViaRest(
       // comment in signMessageViaRest for the rationale.
       signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
     });
-  } catch (e: any) {
-    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-      throw createTimeoutError('Vault signing timed out');
-    }
-    throw createProviderRpcError(-32603, `Vault connection failed: ${e.message}`);
+  } catch (error) {
+    throw solanaConnectionError(error);
   }
-
-  if (!resp.ok) {
-    if (resp.status === 423) throw Object.assign(new Error(VAULT_LOCKED_MESSAGE), { status: 423 });
-    const text = await resp.text().catch(() => '');
-    throw createProviderRpcError(-32603, `Vault sign failed (${resp.status}): ${text}`);
-  }
-
-  const result = await resp.json();
+  const result = await readSolanaVaultResponse(resp, true);
   const clearSignVerification = assertMatchingClearSignReport(preflightReport, result.clearSignReport);
   if (result.clearSignReport?.protectionLevel === 'P0') {
     throw createProviderRpcError(-32603, 'Vault blocked this Solana transaction');
@@ -583,20 +574,10 @@ async function signMessageViaRest(messageBase64: string, accountIndex = 0): Prom
       // out" panel even though the device was still happily waiting.
       signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
     });
-  } catch (e: any) {
-    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-      throw createTimeoutError('Vault sign-message timed out');
-    }
-    throw createProviderRpcError(-32603, `Vault connection failed: ${e.message}`);
+  } catch (error) {
+    throw solanaConnectionError(error);
   }
-
-  if (!resp.ok) {
-    if (resp.status === 423) throw Object.assign(new Error(VAULT_LOCKED_MESSAGE), { status: 423 });
-    const text = await resp.text().catch(() => '');
-    throw createProviderRpcError(-32603, `Vault sign-message failed (${resp.status}): ${text}`);
-  }
-
-  const result = await resp.json();
+  const result = await readSolanaVaultResponse(resp, true);
   console.log(TAG, 'signMessageViaRest result keys:', Object.keys(result));
 
   // Extract the 64-byte Ed25519 signature (base64-encoded)
@@ -646,18 +627,10 @@ async function signOffchainMessageViaRest(
       }),
       signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
     });
-  } catch (e: any) {
-    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-      throw createTimeoutError('Vault Solana sign-offchain timed out');
-    }
-    throw createProviderRpcError(-32603, `Vault connection failed: ${e.message}`);
+  } catch (error) {
+    throw solanaConnectionError(error);
   }
-  if (!resp.ok) {
-    if (resp.status === 423) throw Object.assign(new Error(VAULT_LOCKED_MESSAGE), { status: 423 });
-    const text = await resp.text().catch(() => '');
-    throw createProviderRpcError(-32603, `Vault Solana sign-offchain failed (${resp.status}): ${text}`);
-  }
-  const result = await resp.json();
+  const result = await readSolanaVaultResponse(resp, true);
   if (!result?.signature || !result?.publicKey) {
     throw createProviderRpcError(-32603, 'Vault returned no Solana off-chain signature');
   }

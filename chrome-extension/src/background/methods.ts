@@ -397,6 +397,7 @@ const routeWalletRequest = async (
       eventId: requestInfo?.id,
       error: errorMessage,
       kind,
+      ...(kind === 'user_rejected' ? { code: (error as ProviderRpcError).code } : {}),
     });
 
     if ((error as ProviderRpcError).code && (error as ProviderRpcError).message) {

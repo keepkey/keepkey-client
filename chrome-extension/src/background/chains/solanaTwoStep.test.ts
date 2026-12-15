@@ -303,6 +303,7 @@ describe('side panel SOL transfer through both REST calls and one submission', (
         attempts.push(path === '/' ? body.method : path);
         switch (path) {
           case '/solana/two-step':
+            if (fail === 'probeDenied') return Response.json({ error: 'Signing rejected by user' }, { status: 403 });
             if (fail === 'old') return new Response('', { status: 404 });
             return Response.json({ version: 1, available: true, network, capability: 36 });
           case '/solana/two-step/prepare':
@@ -317,6 +318,8 @@ describe('side panel SOL transfer through both REST calls and one submission', (
           case '/solana/sign-transfer-two-step':
             expect(body).toEqual({ reviewId });
             if (fail === 'rejectDevice') return new Response('', { status: 403 });
+            if (fail === 'rejectDesktop') return Response.json({ error: 'Signing rejected by user' }, { status: 403 });
+            if (fail === 'rejectCode') return Response.json({ details: { code: 'USER_REJECTED' } }, { status: 403 });
             if (fail === 'tamper') tx = fixture(message(9).fill(8, 36, 37).fill(6, 40, 41));
             return Response.json({ version: 1, ...tx.result });
           case '/clearsign/report':
@@ -390,6 +393,23 @@ describe('side panel SOL transfer through both REST calls and one submission', (
     },
   );
 
+  it.each([
+    ['rejectDesktop', 4001],
+    ['rejectCode', 4001],
+    ['rejectDevice', 4100],
+    ['probeDenied', 4100],
+  ] as const)('only reports an explicit signing rejection as 4001 (%s)', async (problem, code) => {
+    fail = problem;
+    const failure = await run().catch(error => error);
+    expect(failure).toMatchObject({ code });
+    expect(failure.kind).toBe(code === 4001 ? 'user_rejected' : undefined);
+    expect(attempts.filter(a => a === '/solana/sign-transfer-two-step')).toHaveLength(
+      problem === 'probeDenied' ? 0 : 1,
+    );
+    expect(attempts).not.toContain('/solana/sign-transaction');
+    expect(submits).toEqual([]);
+  });
+
   it.each(['lost', 'wrongTxid'])('never repeats an ambiguous submission on %s', async problem => {
     fail = problem;
     await expect(run()).rejects.toMatchObject({
@@ -403,10 +423,12 @@ describe('side panel SOL transfer through both REST calls and one submission', (
   });
 
   it('a forged sender label never opts in, and older Desktop keeps legacy behavior', async () => {
-    await expect(run(false)).rejects.toThrow(/legacy selected/);
+    await expect(run(false)).rejects.toThrow(/Could not receive a reply/);
+    expect(attempts.at(-1)).toBe('/solana/sign-transaction');
     expect(attempts).not.toContain('/solana/two-step');
     fail = 'old';
-    await expect(run()).rejects.toThrow(/legacy selected/);
+    await expect(run()).rejects.toThrow(/Could not receive a reply/);
+    expect(attempts.at(-1)).toBe('/solana/sign-transaction');
     expect(attempts).not.toContain('/solana/two-step/prepare');
   });
 

@@ -1,3 +1,4 @@
+import { RequestIssue } from './approval/RequestIssue';
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
   useDisclosure,
@@ -22,7 +23,8 @@ import {
 } from '@chakra-ui/react';
 import { ArrowUpIcon, ArrowDownIcon, ChevronLeftIcon, RepeatIcon } from '@chakra-ui/icons';
 import { withErrorBoundary, withSuspense, groupAllocationByAsset, pickPendingEvent } from '@extension/shared';
-import { approvalStorage, requestStorage } from '@extension/storage';
+import { archiveRequest } from './approval/archiveRequest';
+import { requestStorage } from '@extension/storage';
 
 import Connect from './components/Connect';
 import Loading from './components/Loading';
@@ -284,9 +286,10 @@ const SidePanel = () => {
       setIsRefreshing(true);
       const message = keepkeyState === 5 ? { type: 'REFRESH_ALL_BALANCES' } : { type: 'ON_START', foreground: true };
       const response = await chrome.runtime.sendMessage(message);
-      if (response?.error) toast({ title: response.error, status: 'error', isClosable: true });
-    } catch (e) {
-      console.error(e);
+      if (response?.error)
+        toast({ title: 'Couldn’t load balances', description: response.error, status: 'error', isClosable: true });
+    } catch {
+      toast({ title: 'Couldn’t load balances', status: 'error', isClosable: true });
     } finally {
       setIsRefreshing(false);
     }
@@ -305,10 +308,7 @@ const SidePanel = () => {
       const pick = pickPendingEvent(events as any[], Date.now(), MAX_EVENT_AGE_MS);
       for (const ev of pick.expired) void requestStorage.removeEventById(ev.id);
       for (const ev of pick.superseded) {
-        void (async () => {
-          await requestStorage.removeEventById(ev.id);
-          if (ev.txid || ev.txHash) await approvalStorage.addEvent({ ...ev, status: 'approval' } as any);
-        })().catch(e => console.warn('SidePanel: could not archive finished event', e));
+        void archiveRequest(ev.id).catch(e => console.warn('SidePanel: could not archive finished event', e));
       }
       setPendingEvent(pick.show ?? null);
     } catch (e) {
@@ -732,4 +732,9 @@ const SidePanel = () => {
   );
 };
 
-export default withErrorBoundary(withSuspense(SidePanel, <div>Loading...</div>), <div>Error Occurred</div>);
+export default withErrorBoundary(
+  withSuspense(SidePanel, <div>Loading...</div>),
+  <Flex minH="100vh" p={4} bg="kk.bg">
+    <RequestIssue context="panel" error={null} onClose={() => window.location.reload()} />
+  </Flex>,
+);
