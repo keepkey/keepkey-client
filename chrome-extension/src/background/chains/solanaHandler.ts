@@ -9,7 +9,9 @@ import { createProviderRpcError, createTimeoutError } from '../utils';
 import { signatureComplete } from '../signatureComplete';
 import { assertMatchingClearSignReport, getClearSignReport, type ClearSignReport } from '../clearSignReport';
 import { requireMessageSigningFirmware } from '../firmware';
-import { summarizeSolanaTx } from './solanaTxSummary';
+import { parseSolanaWire, summarizeSolanaTx } from './solanaTxSummary';
+import { jupiterPreview, type VaultSolanaDecode } from './solanaJupiterPreview';
+import { assertSolanaReportBytes, assertSolanaSignedWire } from './solanaSignedWire';
 import { ensureQueryKey } from '../pioneerKey';
 
 const TAG = ' | solanaHandler | ';
@@ -372,22 +374,6 @@ function buildEvent(requestInfo: any, method: string, params: any[]) {
   };
 }
 
-/**
- * Attach a decoded summary of a dApp transaction to its approval event, so the
- * card shows what it does instead of "TO: N/A". A decode failure is surfaced
- * as an error on the card rather than hidden — the device still signs only
- * what the user approves there.
- */
-async function withTxSummary(event: any, txArray: number[], params: any[], requestInfo: any) {
-  try {
-    const signer = await getSolanaAddress(resolveSolanaAccountIndex(params, requestInfo), true);
-    event.solanaTx = summarizeSolanaTx(Uint8Array.from(txArray), signer);
-  } catch (e: any) {
-    event.solanaTxError = e?.message || String(e);
-  }
-  return event;
-}
-
 /** Save event to storage + open popup + wait for user approval */
 async function requestUserApproval(
   event: any,
@@ -426,32 +412,8 @@ function getApiKey(): string {
   return key;
 }
 
-/**
- * Sign a Solana transaction via direct REST call to the vault.
- *
- * POST /solana/sign-transaction { raw_tx: base64, address_n: [...] }
- * Response: { signature: base64(64 bytes), serializedTx: base64(full signed tx) }
- *
- * The vault replaces the dummy 64-byte signature at bytes 1-64 in raw_tx
- * with the real Ed25519 signature from the device.
- */
-/**
- * Ask the vault what a transaction DOES, before the user is asked to approve it.
- *
- * The vault runs this same decoder inside its signing gate, but that happens
- * AFTER the extension has already collected the user's approval — so without
- * this call the approval card has nothing to render and shows "N/A" over a real
- * transfer. Decode-only: no device, no signing (see /solana/decode-transaction).
- *
- * Never throws: a decode failure must still reach the card, as an explicit
- * error the user can see, never as a missing field that reads like "nothing is
- * being moved".
- */
-async function decodeTransactionViaRest(txBase64: string): Promise<{
-  solanaDecoded?: any;
-  solanaDecodeError?: string;
-  requiresBlindSigningConsent?: boolean;
-}> {
+/** Vault's independent decode is advisory. Never hide a failed lookup or decode. */
+async function decodeTransactionViaRest(txBase64: string): Promise<VaultSolanaDecode> {
   try {
     const resp = await fetch(`${VAULT_URL}/solana/decode-transaction`, {
       method: 'POST',
@@ -464,7 +426,11 @@ async function decodeTransactionViaRest(txBase64: string): Promise<{
     if (!resp.ok) {
       return { solanaDecodeError: `vault decode failed: HTTP ${resp.status}`, requiresBlindSigningConsent: true };
     }
-    return await resp.json();
+    const result = await resp.json();
+    if (!result?.solanaDecoded && !result?.solanaDecodeError && !result?.firmwareCannotSign) {
+      throw new Error('Vault returned no Solana decode');
+    }
+    return result;
   } catch (e: any) {
     return {
       solanaDecodeError: `${e?.name || 'Error'}: ${e?.message || String(e)}`,
@@ -473,30 +439,53 @@ async function decodeTransactionViaRest(txBase64: string): Promise<{
   }
 }
 
-/**
- * Build an approval event for a dApp-supplied transaction, with the decode
- * attached. Every tx approval must go through here: buildEvent() alone leaves
- * unsignedTx undefined, and the card then renders an empty payment table.
- */
-async function buildTxApprovalEvent(requestInfo: any, method: string, params: any[], txBase64: string, owner: string) {
+/** Freeze a single wire transaction for local review, both Vault previews and signing. */
+async function buildTxApprovalEvent(requestInfo: any, method: string, params: any[], owner: string) {
+  const bytes = params[0];
+  if (!Array.isArray(bytes) || bytes.length > 1232 || bytes.some(b => !Number.isInteger(b) || b < 0 || b > 255)) {
+    throw createProviderRpcError(4000, 'Invalid Solana transaction bytes');
+  }
+  const original = Uint8Array.from(bytes);
+  const txBase64 = toBase64(bytes);
+  let wire;
+  try {
+    wire = parseSolanaWire(original);
+  } catch (e) {
+    throw createProviderRpcError(4000, `Cannot review Solana transaction: ${e instanceof Error ? e.message : e}`);
+  }
+  if (!wire.signers.includes(owner)) {
+    throw createProviderRpcError(4000, 'The selected Solana account is not a signer of this transaction');
+  }
   const [decoded, reportResult] = await Promise.all([
     decodeTransactionViaRest(txBase64),
     getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner })
       .then(clearSignReport => ({ clearSignReport }))
       .catch((e: any) => ({ clearSignReportError: e?.message || String(e) })),
   ]);
+  if ('clearSignReport' in reportResult) {
+    assertSolanaReportBytes(original, reportResult.clearSignReport, wire.messageOffset);
+  }
   const event: any = buildEvent(requestInfo, method, params);
-  event.unsignedTx = { kind: 'solana', txBase64, ...decoded };
+  event.unsignedTx = { ...decoded, kind: 'solana', txBase64 };
+  event.solanaTx = summarizeSolanaTx(wire, owner);
+  event.jupiterPreview = jupiterPreview(wire, owner, decoded);
   Object.assign(event, reportResult);
-  return event;
+  return { event, txBase64 };
 }
 
 async function signTransactionViaRest(
   txBase64: string,
-  accountIndex = 0,
-  preflightReport?: ClearSignReport,
-  eventId?: string,
-): Promise<{ signature: string; serializedTx: string }> {
+  accountIndex: number,
+  owner: string,
+  event: { id: string; type: string; unsignedTx: { firmwareCannotSign?: boolean }; clearSignReport?: ClearSignReport },
+): Promise<{ serializedTx: string }> {
+  const { clearSignReport: preflightReport, id: eventId } = event;
+  if (event.unsignedTx.firmwareCannotSign === true) {
+    throw createProviderRpcError(4000, 'KeepKey firmware cannot sign this Solana transaction');
+  }
+  if (preflightReport?.protectionLevel === 'P0') {
+    throw createProviderRpcError(4000, 'Vault blocked this Solana transaction');
+  }
   const apiKey = getApiKey();
   let resp: Response;
   try {
@@ -529,21 +518,34 @@ async function signTransactionViaRest(
 
   const result = await resp.json();
   const clearSignVerification = assertMatchingClearSignReport(preflightReport, result.clearSignReport);
+  if (result.clearSignReport?.protectionLevel === 'P0') {
+    throw createProviderRpcError(-32603, 'Vault blocked this Solana transaction');
+  }
+  const serializedTx = result.serializedTx || result.serialized;
+  if (typeof serializedTx !== 'string' || !serializedTx) {
+    throw createProviderRpcError(-32603, 'Vault returned no signed transaction data');
+  }
+
+  // A matching report alone says nothing about the returned wire. Check it
+  // before storing success, returning any bytes to the site or broadcasting.
+  try {
+    await assertSolanaSignedWire(
+      Uint8Array.from(fromBase64(txBase64)),
+      Uint8Array.from(fromBase64(serializedTx)),
+      owner,
+      event.type !== 'solana_signTransaction',
+      result.clearSignReport,
+    );
+  } catch (e) {
+    throw createProviderRpcError(-32603, `Invalid signed Solana transaction: ${e instanceof Error ? e.message : e}`);
+  }
   if (eventId) {
     await requestStorage.updateEventById(eventId, {
       clearSignVerification,
       ...(result.clearSignReport ? { clearSignReport: result.clearSignReport } : {}),
     });
   }
-  const serializedTx = result.serializedTx || result.serialized || '';
-  if (!serializedTx) {
-    throw createProviderRpcError(-32603, 'Vault returned no signed transaction data');
-  }
-
-  return {
-    signature: result.signature || '',
-    serializedTx,
-  };
+  return { serializedTx };
 }
 
 /**
@@ -970,29 +972,11 @@ export const handleSolanaRequest = async (
 
     // ---- Sign transaction ----
     case 'solana_signTransaction': {
-      const txArray: number[] = params[0];
-      if (!txArray || !Array.isArray(txArray)) {
-        throw createProviderRpcError(4000, 'Invalid params: expected transaction as number[]');
-      }
-
-      const txBase64 = toBase64(txArray);
       const accountIndex = resolveSolanaAccountIndex(params, requestInfo);
       const owner = await getSolanaAddress(accountIndex, true);
-      const txEvent = await withTxSummary(
-        await buildTxApprovalEvent(requestInfo, method, params, txBase64, owner),
-        txArray,
-        params,
-        requestInfo,
-      );
-      await requestUserApproval(txEvent, requestInfo, method, params, requireApproval);
-      const txSignResult = await signTransactionViaRest(
-        txBase64,
-        accountIndex,
-        txEvent.clearSignReport,
-        requestInfo.id,
-      );
-
-      // Return the fully signed transaction (vault replaces dummy sig at bytes 1-64)
+      const { event, txBase64 } = await buildTxApprovalEvent(requestInfo, method, params, owner);
+      await requestUserApproval(event, requestInfo, method, params, requireApproval);
+      const txSignResult = await signTransactionViaRest(txBase64, accountIndex, owner, event);
       const signedTxArray = fromBase64(txSignResult.serializedTx);
 
       signatureComplete(requestInfo.id);
@@ -1039,6 +1023,9 @@ export const handleSolanaRequest = async (
       const reportResult = await getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner: sender })
         .then(clearSignReport => ({ clearSignReport }))
         .catch((e: any) => ({ clearSignReportError: e?.message || String(e) }));
+      if ('clearSignReport' in reportResult) {
+        assertSolanaReportBytes(Uint8Array.from(fromBase64(txBase64)), reportResult.clearSignReport);
+      }
 
       if (!requestInfo.id) requestInfo.id = uuidv4();
       const event: any = {
@@ -1085,7 +1072,7 @@ export const handleSolanaRequest = async (
         throw createProviderRpcError(4001, 'User denied transaction');
       }
 
-      const signResult = await signTransactionViaRest(txBase64, acctIdx, event.clearSignReport, requestInfo.id);
+      const signResult = await signTransactionViaRest(txBase64, acctIdx, sender, event);
       const txSignature = await broadcastTransaction(signResult.serializedTx);
 
       // Persist txid so the approval UI's success state can show it.
@@ -1115,32 +1102,11 @@ export const handleSolanaRequest = async (
 
     // ---- Sign and send transaction ----
     case 'solana_signAndSendTransaction': {
-      const sendTxArray: number[] = params[0];
-      if (!sendTxArray || !Array.isArray(sendTxArray)) {
-        throw createProviderRpcError(4000, 'Invalid params: expected transaction as number[]');
-      }
-
-      // Decode BEFORE approval: this path broadcasts immediately after signing,
-      // so an unreviewable screen here is the most expensive one in the wallet.
-      const sendBase64 = toBase64(sendTxArray);
       const accountIndex = resolveSolanaAccountIndex(params, requestInfo);
       const owner = await getSolanaAddress(accountIndex, true);
-      const sendEvent = await withTxSummary(
-        await buildTxApprovalEvent(requestInfo, method, params, sendBase64, owner),
-        sendTxArray,
-        params,
-        requestInfo,
-      );
-
-      await requestUserApproval(sendEvent, requestInfo, method, params, requireApproval);
-
-      // Sign via direct REST call
-      const signResult = await signTransactionViaRest(
-        sendBase64,
-        accountIndex,
-        sendEvent.clearSignReport,
-        requestInfo.id,
-      );
+      const { event, txBase64 } = await buildTxApprovalEvent(requestInfo, method, params, owner);
+      await requestUserApproval(event, requestInfo, method, params, requireApproval);
+      const signResult = await signTransactionViaRest(txBase64, accountIndex, owner, event);
 
       // Broadcast via Solana RPC (vault has no broadcast endpoint)
       const txSignature = await broadcastTransaction(signResult.serializedTx);

@@ -171,7 +171,14 @@ export default function RequestDetailsCard({ transaction }: any) {
     );
   }
   if (transaction?.type === 'solana_signTransaction' || transaction?.type === 'solana_signAndSendTransaction') {
-    return <SolanaTxDetails summary={transaction?.solanaTx} error={transaction?.solanaTxError} />;
+    return (
+      <SolanaTxDetails
+        summary={transaction.solanaTx}
+        error={transaction.solanaTxError}
+        vault={unsignedTx}
+        preview={transaction.jupiterPreview}
+      />
+    );
   }
 
   const isSignMessage =
@@ -318,7 +325,7 @@ export default function RequestDetailsCard({ transaction }: any) {
           {decodeError && (
             <Box mb={3} p={3} borderWidth="1px" borderColor="red.500" borderRadius="md" bg="red.900">
               <Text fontWeight="bold" color="red.200">
-                Could not decode this transaction — do not approve unless you trust this site.
+                Vault could not decode this transaction. Reject it if you cannot verify the effects.
               </Text>
               <Text fontSize="xs" color="red.200" mt={1} wordBreak="break-all">
                 {decodeError}

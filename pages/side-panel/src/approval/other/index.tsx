@@ -71,7 +71,16 @@ export function OtherTransaction({ transaction: initialTransaction, handleRespon
   const isHive = transaction?.chain === 'hive' || String(transaction?.networkId ?? '').startsWith('hive:');
   const hiveView = useMemo(() => (isHive ? buildHiveApprovalView(transaction) : null), [isHive, transaction]);
   const vaultBlocked = transaction?.clearSignReport?.protectionLevel === 'P0';
-  const blockReason = vaultBlocked ? 'Vault blocked this transaction' : hiveBlockReasonFor(hiveView, 'keepkey');
+  const solanaRequest =
+    transaction?.type === 'solana_signTransaction' || transaction?.type === 'solana_signAndSendTransaction';
+  let blockReason = vaultBlocked ? 'Vault blocked this transaction' : hiveBlockReasonFor(hiveView, 'keepkey');
+  if (solanaRequest && !blockReason) {
+    if (transaction.unsignedTx?.firmwareCannotSign === true)
+      blockReason = 'KeepKey firmware cannot sign this transaction';
+    else if (!transaction.solanaTx) blockReason = 'Cannot review this Solana transaction';
+    else if (transaction.solanaTx.warnings.some((w: { code: string }) => w.code === 'NOT_SIGNER'))
+      blockReason = 'The selected account is not a signer';
+  }
   const approve = () => handleResponse('accept');
 
   const handleReload = () => {

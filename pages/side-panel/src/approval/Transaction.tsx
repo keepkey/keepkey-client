@@ -310,7 +310,7 @@ const Transaction = ({
       case 'utxo':
         return <UtxoTransaction transaction={event} handleResponse={handleResponse} />;
       case 'other':
-        return <OtherTransaction transaction={event} handleResponse={handleResponse} />;
+        return <OtherTransaction key={event.id} transaction={event} handleResponse={handleResponse} />;
       default:
         return <div>Unknown Transaction Type {transactionType}</div>;
     }
