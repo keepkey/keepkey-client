@@ -154,3 +154,16 @@ export function revertCardMessage(e: unknown): string {
   const reason = revertReason(e);
   return `The network says it would revert${reason ? ` (${reason})` : ''}. If you approve, KeepKey checks again and will not sign it while it still fails. The site may be waiting for an earlier transaction to confirm.`;
 }
+
+/**
+ * The user closed a card: take its event out of storage, or the panel shows the
+ * same card again on every reopen and reload. A sent one is kept in history.
+ */
+export async function discardApprovalEvent<E extends ApprovalEventLike>(
+  ev: E,
+  pending: { removeEventById: (id: string) => Promise<unknown> },
+  history: { addEvent: (ev: any) => Promise<unknown> },
+): Promise<void> {
+  await pending.removeEventById(ev.id);
+  if (ev.txid || ev.txHash) await history.addEvent({ ...ev, status: 'approval' });
+}

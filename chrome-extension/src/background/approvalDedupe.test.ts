@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { canonicalJson, createInflightRequests, requestKey, shouldDedupe } from './inflightRequests';
 import {
   approvalPhase,
+  discardApprovalEvent,
   failedEventPatch,
   initialApprovalView,
   interruptedEventPatch,
@@ -212,5 +213,30 @@ describe('revert, said plainly', () => {
     expect(revertMessage(ethersRevert)).toContain('not signed or sent');
     expect(revertMessage(pioneer422)).toMatch(/execution reverted\)/);
     expect(revertCardMessage(ethersRevert)).toContain('KeepKey checks again');
+  });
+});
+
+describe('closing a card', () => {
+  const run = async (ev: { id: string; status: string; txHash?: string }) => {
+    let stored = [ev];
+    const history = { addEvent: vi.fn(async () => {}) };
+    const pending = {
+      removeEventById: async (id: string) => {
+        stored = stored.filter(e => e.id !== id);
+      },
+    };
+    await discardApprovalEvent(ev, pending, history);
+    return { show: pickPendingEvent(stored, Date.now(), 60_000).show, history };
+  };
+
+  it('a failed request does not come back', async () => {
+    const { show, history } = await run({ id: 'a', status: 'failed' });
+    expect(show).toBeNull();
+    expect(history.addEvent).not.toHaveBeenCalled();
+  });
+
+  it('a sent one is kept in history', async () => {
+    const { history } = await run({ id: 'a', status: 'confirmation_unknown', txHash: '0x1' });
+    expect(history.addEvent).toHaveBeenCalledWith({ id: 'a', status: 'approval', txHash: '0x1' });
   });
 });
