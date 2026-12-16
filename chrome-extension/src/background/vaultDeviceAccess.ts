@@ -82,6 +82,7 @@ export function keepKeyConnectionCode(connection: VaultConnectionState, initiali
 export const isForegroundDeviceRequest = (method?: string): boolean =>
   !!method &&
   !/disconnect/i.test(method) &&
-  /(?:sign|transfer|requestAccounts|request_accounts|connect|request_pubkeys|getPublicKey|requestAddAccount)/i.test(
-    method,
-  );
+  (method === 'solana_getAccounts' ||
+    /(?:sign|transfer|requestAccounts|request_accounts|connect|request_pubkeys|getPublicKey|requestAddAccount)/i.test(
+      method,
+    ));

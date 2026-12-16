@@ -37,7 +37,9 @@ import { getMoneroUiRows, getMoneroAddress, MONERO_NETWORK_ID } from './chains/m
 import { getCachedFirmwareVersion } from './firmware';
 
 const HIVE_NETWORK_ID = 'hive:beeab0de';
-import { handleWalletRequest } from './methods';
+import { cancelWalletApprovals, handleWalletRequest } from './methods';
+import { clearWalletStorage } from './walletStorageReset';
+import { showAddressOnDevice } from './showAddress';
 import { isSidePanelSender, siteFromSender } from './senderSite';
 import { initMcpBridge } from './mcpBridge';
 import { setApprovalBadge } from './popup';
@@ -158,38 +160,47 @@ function pushStateChangeEvent() {
     .sendMessage({
       type: 'KEEPKEY_STATE_CHANGED',
       state: KEEPKEY_STATE,
-      connection: wallet.getConnectionState(),
+      connection: panelConnection(),
     })
     .catch(() => {
       // Ignore — no popup/sidebar listening
     });
 }
 
+// A newly attached device can appear in public health before its identity
+// has been matched against a portfolio restored in watch-only mode.
+function panelConnection() {
+  const connection = wallet.getConnectionState();
+  return wallet.isInitialized() && !wallet.isDeviceConnected() ? { ...connection, devicePresent: false } : connection;
+}
+
 // Throttle device-probe attempts to avoid hammering the vault while in view-only mode.
 let lastDeviceProbeAt = 0;
 const DEVICE_PROBE_INTERVAL_MS = 15_000;
 
-// Separate, longer throttle for the "already-connected, verify deviceId hasn't
-// changed" re-probe. Vault + device hot-swap is rare enough that 30s latency
-// on detection is fine; keeping this longer than the view-only probe avoids
-// doubling the getFeatures traffic on the steady-state path.
+// Health polls use the cheap active-device endpoint. Keep a slower feature
+// probe for older Vaults and for updates to the current device's metadata.
 let lastDeviceVerifyAt = 0;
 const DEVICE_VERIFY_INTERVAL_MS = 30_000;
 
-/**
- * Called when we detect that the vault is now paired with a different
- * KeepKey than the one we had cached. Clears every piece of state keyed
- * to the previous device and re-fetches from the new one.
- */
-async function handleDeviceSwitch(newDeviceInfo: any, selectedEvmAddress?: string) {
+let resetting = false;
+let displayPending = false;
+let displayInterrupted = false;
+let reloadingWallet = false;
+wallet.onWalletInvalidated(clearWalletViews);
+
+async function clearWalletViews(mismatch: boolean) {
   const tag = TAG + ' | handleDeviceSwitch | ';
   console.warn(tag, 'Device swap detected. Purging caches and re-fetching.');
 
   // No provider call may keep observing the previous wallet during the refresh.
   ADDRESS = '';
+  cancelWalletApprovals();
+  stopSwapEventStream();
+  void chrome.runtime.sendMessage({ type: 'WALLET_IDENTITY_CHANGED', mismatch }).catch(() => {});
   // Invalidate prior sessions without broadcasting the new wallet's address to
-  // every open origin. A dApp receives the new account when it reconnects.
-  void chrome.tabs
+  // every open origin. Let disconnect messages leave before a worker restart.
+  const disconnectTabs = chrome.tabs
     .query({})
     .then(tabs =>
       Promise.allSettled(
@@ -200,11 +211,12 @@ async function handleDeviceSwitch(newDeviceInfo: any, selectedEvmAddress?: strin
     )
     .catch(e => console.warn(tag, 'Could not notify tabs of wallet change:', e));
   // In-memory + storage cache owned by wallet.ts
-  const walletGeneration = ++balanceWalletGeneration;
+  ++balanceWalletGeneration;
   ++latestFetchId;
 
   // Balance caches — pubkey-keyed, so they're poisoned by the old device
   cachedBalances = [];
+  portfolioUpdatedAt = 0;
   hiddenBalances = [];
   balancesFetchInProgress = null;
   lastFetchError = null;
@@ -220,45 +232,62 @@ async function handleDeviceSwitch(newDeviceInfo: any, selectedEvmAddress?: strin
   resetTonState();
   resetHiveState();
 
-  await wallet.handleDeviceSwitch(newDeviceInfo);
-  if (walletGeneration !== balanceWalletGeneration) return;
+  await Promise.all([
+    assetContextStorage.clearContext(),
+    chrome.storage.local.remove([EVM_ADDRESS_KEY, PORTFOLIO_CACHE_KEY, 'hiveConnectedOrigins']),
+    clearOrphanedApprovalEvents(),
+    Promise.race([disconnectTabs, new Promise(resolve => setTimeout(resolve, 1000))]),
+  ]);
+}
 
-  // Re-fetch against the new device. refreshPubkeys re-probes and pulls
-  // a fresh pubkey batch, then updates state.initialized.
+function publishWalletState() {
+  KEEPKEY_STATE = keepKeyConnectionCode(wallet.getConnectionState(), wallet.isInitialized());
+  updateIcon();
+  pushStateChangeEvent();
+}
+
+async function populateSwitchedWallet() {
+  const generation = balanceWalletGeneration;
+  // The batch does not include these chains. Rebuild them only for the new wallet.
+  await Promise.allSettled([
+    prefetchSolanaAccounts(),
+    prefetchTronPubkey(),
+    prefetchTonAddress(),
+    getHiveAccountInfo(),
+  ]);
+  if (generation !== balanceWalletGeneration) return;
+  await resolveEvmAddress();
+  if (generation !== balanceWalletGeneration) return;
+  pushBalancesUpdated();
+  refreshOpeningPortfolio(generation).catch(() => console.warn(TAG, 'Post-switch balance fetch failed.'));
+}
+
+async function handleDeviceSwitch(newDeviceInfo: any, mismatch = false) {
+  const tag = TAG + ' | handleDeviceSwitch | ';
   try {
+    const generation = balanceWalletGeneration + 1;
+    await wallet.handleDeviceSwitch(newDeviceInfo, mismatch);
+    if (generation !== balanceWalletGeneration || resetting) return;
     await wallet.refreshPubkeys();
-    ADDRESS = selectedEvmAddress || wallet.getPubkeys(ChainToNetworkId[Chain.Ethereum])[0]?.address || '';
-
-    // refreshPubkeys only hits getDefaultPaths() — the big batched
-    // derivation. Solana, Tron, and TON addresses are *dynamically*
-    // added at onStart via these prefetches (SOL needs solanaGetAddress,
-    // TRX needs tronGetAddress, TON needs tonGetAddress — none of which
-    // are in the xpub.getPublicKeys batch). Without re-running them on
-    // a device swap, those three chains end up with stale per-chain
-    // caches (zeroed out by resetXState above) and no pubkeys, so
-    // they'd vanish from the network dropdown until a user manually
-    // visited the asset or reloaded the extension.
-    //
-    // Fire in parallel — each is non-throwing, so an individual chain
-    // failure won't take the others down.
-    await Promise.allSettled([
-      prefetchSolanaAccounts(),
-      prefetchTronPubkey(),
-      prefetchTonAddress(),
-      getHiveAccountInfo(), // warm the Hive cache before pushBalancesUpdated so the UI lists it on first paint
-    ]);
-    await resolveEvmAddress();
-
-    pushStateChangeEvent();
-    pushBalancesUpdated();
-    // Kick a fresh balance fetch in the background so the dashboard
-    // swaps to the new device's balances without waiting for the next
-    // user-triggered refresh.
-    refreshOpeningPortfolio(walletGeneration).catch(e => console.warn(tag, 'Post-switch balance fetch failed:', e));
+    if (generation === balanceWalletGeneration && wallet.isInitialized()) await populateSwitchedWallet();
   } catch (e) {
     console.error(tag, 'Failed to re-fetch pubkeys after device switch:', (e as Error)?.message || e);
-    pushStateChangeEvent();
     throw e;
+  } finally {
+    publishWalletState();
+  }
+}
+
+// A different passphrase can select another wallet on the same physical device.
+// Passive checks use the same cache namespace as initialization, never a PIN prompt.
+async function checkCachedWallet(checkDevice = false) {
+  const generation = balanceWalletGeneration;
+  const active = checkDevice ? await wallet.activeDeviceId() : null;
+  if ((active && active !== wallet.getDeviceId()) || (await wallet.cachedWalletChanged())) {
+    if (generation !== balanceWalletGeneration || resetting || reloadingWallet) return;
+    await handleDeviceSwitch(
+      active ? { deviceId: active, label: 'KeepKey', model: 'KeepKey' } : wallet.getDeviceInfo(),
+    );
   }
 }
 
@@ -267,37 +296,62 @@ async function handleDeviceSwitch(newDeviceInfo: any, selectedEvmAddress?: strin
 // state transitions. If the previous tick is still running, skip this
 // one. Combined with AbortSignal.timeout(3000) below, the worst case is
 // one stalled request hung for 3s before the next tick can run.
-let healthPollInflight = false;
+let healthPollInflight: Promise<void> | null = null;
 
-async function checkKeepKey() {
-  if (healthPollInflight) return;
-  healthPollInflight = true;
+function checkKeepKey() {
+  if (healthPollInflight || resetting || reloadingWallet || onStartInFlight) return;
+  healthPollInflight = pollVault().finally(() => {
+    healthPollInflight = null;
+  });
+  return healthPollInflight;
+}
+
+async function pollVault() {
   const prevState = KEEPKEY_STATE;
   try {
     const response = await fetch('http://localhost:1646/api/health', { signal: AbortSignal.timeout(3000) });
     if (response.ok) {
-      const previousConnection = JSON.stringify(wallet.getConnectionState());
-      wallet.recordVaultHealth(await response.json().catch(() => ({})));
+      const previous = wallet.getConnectionState();
+      const health = await response.json().catch(() => ({}));
+      wallet.recordVaultHealth(health);
+      if (displayPending && health.device_connected === false) displayInterrupted = true;
+      const unlocked = previous.deviceLocked && health.device_locked === false;
+      if (wallet.isInitialized() && health.device_connected) {
+        const active = await wallet.activeDeviceId();
+        if (resetting || reloadingWallet) return;
+        if (active && active !== wallet.getDeviceId()) {
+          await handleDeviceSwitch({ deviceId: active, label: 'KeepKey', model: 'KeepKey' }).catch(() =>
+            console.warn(TAG, 'Waiting for the new wallet to become available.'),
+          );
+          return;
+        }
+        if (unlocked && !displayPending) {
+          const prior = balanceWalletGeneration;
+          await checkCachedWallet();
+          if (prior !== balanceWalletGeneration) return;
+        }
+      }
       KEEPKEY_STATE = keepKeyConnectionCode(wallet.getConnectionState(), wallet.isInitialized());
-      if (JSON.stringify(wallet.getConnectionState()) !== previousConnection) pushStateChangeEvent();
+      if (JSON.stringify(wallet.getConnectionState()) !== JSON.stringify(previous)) pushStateChangeEvent();
       updateIcon();
       if (KEEPKEY_STATE !== prevState) pushStateChangeEvent();
+      if (displayPending || (wallet.isInitialized() && health.device_connected === false)) return;
       // If the wallet is initialized but in view-only mode, try to upgrade by
       // probing the device and re-fetching pubkeys (throttled).
       const now = Date.now();
-      const mayProbe = now - lastDeviceProbeAt >= DEVICE_PROBE_INTERVAL_MS;
+      const attached = !previous.devicePresent && health.device_connected === true;
+      const mayProbe = attached || unlocked || now - lastDeviceProbeAt >= DEVICE_PROBE_INTERVAL_MS;
       if (wallet.isInitialized() && !wallet.isDeviceConnected() && mayProbe) {
         lastDeviceProbeAt = now;
         // View-only state came from the pubkey cache, which may belong to a
         // different KeepKey than the one that just answered.
-        const cachedId = wallet.getDeviceId();
-        wallet
+        const prior = balanceWalletGeneration;
+        await wallet
           .refreshFromDevice()
           .then(async upgraded => {
             if (upgraded) {
-              const probedId = wallet.getDeviceId();
-              if (cachedId && probedId && cachedId !== probedId) {
-                await handleDeviceSwitch(wallet.getDeviceInfo());
+              if (prior !== balanceWalletGeneration) {
+                await ensureStarted();
                 return;
               }
               console.log(TAG, 'Device reconnected — refreshed pubkeys from device');
@@ -318,21 +372,13 @@ async function checkKeepKey() {
         // hot-swap to a different KeepKey will look identical to the /docs
         // endpoint but returns a different device_id from getFeatures.
         const mayVerify = now - lastDeviceVerifyAt >= DEVICE_VERIFY_INTERVAL_MS;
-        if (mayVerify) {
+        if (unlocked || mayVerify) {
           lastDeviceVerifyAt = now;
-          const beforeId = wallet.getDeviceId();
-          wallet
-            .probeDevice()
-            .then(ok => {
-              if (!ok) return; // probe failure — next tick will set state=4
-              const afterId = wallet.getDeviceId();
-              if (beforeId && afterId && beforeId !== afterId) {
-                handleDeviceSwitch(wallet.getDeviceInfo()).catch(e =>
-                  console.error(TAG, 'handleDeviceSwitch failed:', e),
-                );
-              }
-            })
-            .catch(e => console.warn(TAG, 'Feature re-probe failed:', (e as Error)?.message || e));
+          const prior = balanceWalletGeneration;
+          if (!unlocked) await checkCachedWallet();
+          if (prior !== balanceWalletGeneration) return;
+          await wallet.probeDevice();
+          if (prior !== balanceWalletGeneration) await ensureStarted();
         }
       }
     }
@@ -349,11 +395,10 @@ async function checkKeepKey() {
       resetHiveState();
     }
     wallet.markVaultUnreachable();
+    if (displayPending) displayInterrupted = true;
     KEEPKEY_STATE = 4; // API transport is unreachable, independently of the PIN.
     updateIcon();
     if (KEEPKEY_STATE !== prevState) pushStateChangeEvent();
-  } finally {
-    healthPollInflight = false;
   }
 }
 
@@ -368,10 +413,16 @@ let ethereumSyncInFlight: Promise<void> | null = null;
 
 function syncEthereumAccount(): Promise<void> {
   if (!ethereumSyncInFlight) {
+    let generation = balanceWalletGeneration;
     ethereumSyncInFlight = synchronizeEthereumAccount(wallet.getSdk(), wallet.getPubkeys(), ADDRESS, async address => {
-      await handleDeviceSwitch(wallet.getDeviceInfo(), address);
+      if (generation !== balanceWalletGeneration) throw Error('Wallet changed. Connect again.');
+      await handleDeviceSwitch(wallet.getDeviceInfo());
+      if (!wallet.getPubkeys().some(pk => pk.address?.toLowerCase() === address.toLowerCase()))
+        throw Error('Wallet changed. Reload your wallet in KeepKey.');
+      generation = balanceWalletGeneration;
     })
       .then(address => {
+        if (generation !== balanceWalletGeneration) throw Error('Wallet changed. Connect again.');
         ADDRESS = address;
       })
       .finally(() => {
@@ -389,10 +440,13 @@ const EVM_ADDRESS_KEY = 'keepkey-evm-address';
 // Set ADDRESS and tell open tabs (EIP-1193 accountsChanged), the same way
 // a chain switch broadcasts chainChanged.
 async function setEvmAddress(address: string, persist: boolean) {
+  const generation = balanceWalletGeneration;
   if (persist) await chrome.storage.local.set({ [EVM_ADDRESS_KEY]: address }).catch(() => {});
+  if (generation !== balanceWalletGeneration) return;
   if (address.toLowerCase() === ADDRESS.toLowerCase()) return;
   ADDRESS = address;
   chrome.tabs.query({}, tabs => {
+    if (generation !== balanceWalletGeneration || ADDRESS !== address) return;
     for (const tab of tabs) {
       if (!tab.id) continue;
       chrome.tabs.sendMessage(tab.id, { type: 'ACCOUNTS_CHANGED', accounts: [address] }).catch(() => {});
@@ -400,9 +454,49 @@ async function setEvmAddress(address: string, persist: boolean) {
   });
 }
 
+// Older builds could replace the key cache but leave a previous account
+// in the selected asset, EVM preference and portfolio. This can also happen
+// when key caching is disabled, so compare against the newly loaded rows.
+async function checkSavedWalletViews() {
+  const generation = balanceWalletGeneration;
+  const saved = await chrome.storage.local.get([EVM_ADDRESS_KEY, 'keepkey-asset-context']);
+  if (generation !== balanceWalletGeneration || !wallet.isInitialized()) return;
+  const ctx = saved['keepkey-asset-context'];
+  const addresses = new Set(
+    wallet
+      .getPubkeys()
+      .filter(pk => pk.networks?.includes('eip155:1') || pk.networks?.includes('eip155:*'))
+      .map(pk => pk.address?.toLowerCase())
+      .filter(Boolean),
+  );
+  const selected = [saved[EVM_ADDRESS_KEY]];
+  if (ctx?.networkId?.startsWith('eip155:')) {
+    selected.push(ctx.address, ...(Array.isArray(ctx.pubkeys) ? ctx.pubkeys.map((pk: any) => pk?.address) : []));
+  }
+  if (selected.some(value => typeof value === 'string' && value && !addresses.has(value.toLowerCase()))) {
+    await clearWalletViews(false);
+  } else if (
+    ctx?.networkId &&
+    !ctx.networkId.startsWith('eip155:') &&
+    ctx.networkId !== HIVE_NETWORK_ID &&
+    ctx.networkId !== MONERO_NETWORK_ID &&
+    Array.isArray(ctx.pubkeys)
+  ) {
+    // A legacy selection can outlive its keys even without an EVM preference.
+    // Dynamic addresses may still be loading. Drop the view until reselected.
+    const rows = wallet.getPubkeys(ctx.networkId);
+    const identity = (row: any) => row?.address || row?.pubkey || row?.master;
+    if (ctx.pubkeys.some((row: any) => identity(row) && !rows.some(pk => identity(pk) === identity(row)))) {
+      await assetContextStorage.clearContext();
+      void chrome.runtime.sendMessage({ type: 'ASSET_CONTEXT_CLEARED' }).catch(() => {});
+    }
+  }
+}
+
 // Re-derive ADDRESS from the current pubkeys: the saved pick if it's on this
 // device, else account 0. Call after anything that replaces the pubkey set.
 async function resolveEvmAddress() {
+  const generation = balanceWalletGeneration;
   const addresses = wallet
     .getPubkeys()
     .filter((pk: any) => pk.networks?.includes('eip155:1') || pk.networks?.includes('eip155:*'))
@@ -410,7 +504,9 @@ async function resolveEvmAddress() {
     .filter(Boolean);
   const stored = await chrome.storage.local.get(EVM_ADDRESS_KEY).catch(() => ({}) as Record<string, any>);
   const address = pickEvmAddress(addresses, stored[EVM_ADDRESS_KEY]);
-  if (address) await setEvmAddress(address, false);
+  // Restoring an account is private to this wallet. Only an explicit user
+  // selection broadcasts a non-empty address to connected sites.
+  if (generation === balanceWalletGeneration) ADDRESS = address || '';
 }
 
 // ---- Balance fetching via Pioneer API ----
@@ -474,10 +570,11 @@ function persistPortfolio(balances: any[]) {
 // Kicked once at worker start. GET_APP_BALANCES awaits it before reading the
 // cache so the very first dashboard paint can use last-good data.
 const portfolioHydrated: Promise<void> = (async () => {
+  const generation = balanceWalletGeneration;
   try {
     const data = await chrome.storage.local.get(PORTFOLIO_CACHE_KEY);
     const cached = data[PORTFOLIO_CACHE_KEY];
-    if (cached?.balances?.length && cachedBalances.length === 0) {
+    if (generation === balanceWalletGeneration && cached?.balances?.length && cachedBalances.length === 0) {
       cachedBalances = cached.balances;
       hiddenBalances = cached.hidden || [];
       portfolioUpdatedAt = cached.updatedAt || 0;
@@ -1046,7 +1143,6 @@ void clearOrphanedApprovalEvents();
 
 const onStart = async function () {
   const tag = TAG + ' | onStart | ';
-  const generation = balanceWalletGeneration;
   try {
     console.log(tag, 'Starting...');
     // Orphan cleanup runs at module-load time (above) so the side
@@ -1057,6 +1153,8 @@ const onStart = async function () {
     resetTonState();
     resetHiveState();
     await wallet.init();
+    if (resetting) return;
+    let generation = balanceWalletGeneration;
     console.log(tag, 'Wallet initialized');
 
     if (!wallet.isInitialized()) {
@@ -1133,23 +1231,15 @@ const onStart = async function () {
     const pubkeys = wallet.getPubkeys();
     console.log(tag, 'pubkeys:', pubkeys.length);
 
-    // Run migration check once per session
-    const { pubkeyStorage: migrationStorage } = await import('@extension/storage');
-    try {
-      const migrated = await migrationStorage.migrateFromVault();
-      if (migrated) {
-        console.log('Successfully migrated pubkeys from vault');
-      }
-    } catch (error) {
-      console.warn('Migration check failed (normal if vault not installed):', error);
-    }
-
+    if (generation !== balanceWalletGeneration) return;
+    await checkSavedWalletViews();
+    if (resetting || !wallet.isInitialized()) return;
+    generation = balanceWalletGeneration;
     const pubkeysEth = wallet.getPubkeys(ChainToNetworkId[Chain.Ethereum]);
     if (pubkeysEth.length > 0) {
       console.log(tag, 'Ethereum pubkeys:', pubkeysEth.length);
       await resolveEvmAddress();
       if (ADDRESS) {
-        console.log(tag, 'Ethereum address:', ADDRESS);
         KEEPKEY_STATE = 5;
         updateIcon();
         pushStateChangeEvent();
@@ -1208,6 +1298,7 @@ const onStart = async function () {
 // Collapse concurrent callers into one run.
 let onStartInFlight: Promise<void> | null = null;
 function ensureStarted(): Promise<void> {
+  if (resetting || reloadingWallet) return Promise.resolve();
   if (onStartInFlight) return onStartInFlight;
   onStartInFlight = onStart().finally(() => {
     onStartInFlight = null;
@@ -1239,6 +1330,7 @@ setTimeout(() => {
 initMcpBridge({
   getKeepKeyState: () => KEEPKEY_STATE,
   walletRequest: async (chain: string, method: string, params: any[]) => {
+    if (resetting || reloadingWallet) throw Error('Wallet is changing. Connect again when it has loaded.');
     if (!wallet.isInitialized()) await ensureStarted();
     if (!wallet.isInitialized() && isForegroundDeviceRequest(method)) await ensureForegroundWallet();
     // Same post-init check WALLET_REQUEST does, so an agent calling with the
@@ -1272,7 +1364,94 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
     const tag = TAG + ' | chrome.runtime.onMessage | ';
 
     try {
+      if (message.type === 'GET_KEEPKEY_STATE') {
+        const switching = resetting || reloadingWallet || (KEEPKEY_STATE === 5 && !wallet.isInitialized());
+        sendResponse({ state: switching ? 0 : KEEPKEY_STATE, connection: panelConnection() });
+        return;
+      }
+      if (resetting || reloadingWallet) {
+        sendResponse({ success: false, error: 'Wallet is changing. Try again when it has loaded.' });
+        return;
+      }
       switch (message.type) {
+        case 'RELOAD_ACTIVE_WALLET': {
+          if (!isSidePanelSender(sender, chrome.runtime.id) || displayPending || foregroundInitInFlight) {
+            sendResponse({ success: false, error: 'Finish the current device request and try again in Settings.' });
+            break;
+          }
+          reloadingWallet = true;
+          let success = false;
+          try {
+            await Promise.allSettled([healthPollInflight, onStartInFlight, ethereumSyncInFlight]);
+            await wallet.reloadActiveWallet();
+            const generation = balanceWalletGeneration;
+            await populateSwitchedWallet();
+            success = generation === balanceWalletGeneration && wallet.isInitialized();
+          } catch {
+            console.warn(tag, 'Could not load the active wallet from Desktop.');
+          } finally {
+            reloadingWallet = false;
+            publishWalletState();
+          }
+          sendResponse({ success });
+          break;
+        }
+        case 'CLEAR_WALLET_STORAGE': {
+          if (!isSidePanelSender(sender, chrome.runtime.id) || displayPending) {
+            sendResponse({ success: false, error: 'Use Settings after any device display has finished.' });
+            break;
+          }
+          resetting = true;
+          try {
+            try {
+              await wallet.beginStorageReset();
+            } finally {
+              await clearWalletStorage();
+            }
+            sendResponse({ success: true });
+            chrome.runtime.reload();
+          } catch {
+            resetting = false;
+            wallet.allowStorageResetRetry();
+            KEEPKEY_STATE = keepKeyConnectionCode(wallet.getConnectionState(), false);
+            pushStateChangeEvent();
+            sendResponse({ success: false, error: 'Some wallet data could not be cleared. Please try again.' });
+          }
+          break;
+        }
+        case 'SHOW_ADDRESS_ON_DEVICE': {
+          if (!isSidePanelSender(sender, chrome.runtime.id) || displayPending || !wallet.isInitialized()) {
+            sendResponse({ success: false, error: 'Open the side panel and wait for the wallet to finish loading.' });
+            break;
+          }
+          displayPending = true;
+          displayInterrupted = false;
+          const generation = balanceWalletGeneration;
+          try {
+            const result = await showAddressOnDevice(message, wallet.getSdk(), wallet.getPubkeys(), wallet.getPaths());
+            const active = await wallet.activeDeviceId();
+            if (generation !== balanceWalletGeneration || displayInterrupted) {
+              sendResponse({ success: false, error: 'Wallet changed. Open Receive and compare again.' });
+            } else if (result.mismatch || (active && active !== wallet.getDeviceId())) {
+              sendResponse({ success: false, mismatch: true, error: 'Address mismatch. Do not use this address.' });
+              await handleDeviceSwitch(null, true).catch(() => {});
+            } else if (result.success && !active) {
+              // Older Desktop versions lack the active-device route. A late
+              // response after a disconnect still must not confirm an address.
+              const present = await fetch('http://localhost:1646/api/health', { signal: AbortSignal.timeout(3000) })
+                .then(async response => response.ok && (await response.json()).device_connected === true)
+                .catch(() => false);
+              sendResponse(
+                present && !displayInterrupted && generation === balanceWalletGeneration
+                  ? result
+                  : { success: false, error: 'Reconnect your KeepKey and compare the address again.' },
+              );
+            } else sendResponse(result);
+          } finally {
+            displayPending = false;
+          }
+          break;
+        }
         case 'WALLET_REQUEST': {
           noteSolanaRequest(message.requestInfo);
           // MV3 evicts the service worker after ~30s idle, wiping all in-memory
@@ -1334,25 +1513,6 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
                 isSidePanelSender(sender, chrome.runtime.id),
               );
 
-              // [HANDOFF] log: emit params + result on a single line per call so a
-              // dApp-flow audit can be reconstructed by `grep '[HANDOFF]'` in the
-              // background console. Especially valuable for read-side RPCs (eth_call,
-              // eth_getBalance, eth_estimateGas, eth_getCode, eth_getTransactionCount)
-              // that build the dApp's view of wallet state — if any of those return a
-              // value that contradicts mainnet, the dApp builds a doomed request body
-              // (e.g. wrong Permit2 nonce → /v1/swap 404).
-              if (chain === 'solana') {
-                sendResponse({ result });
-                break;
-              }
-              const resultType = typeof result;
-              const resultPreview =
-                resultType === 'string'
-                  ? `len=${(result as string).length} value=${result}`
-                  : `value=${JSON.stringify(result)}`;
-              console.log(
-                `[HANDOFF] BEX → content script (${chain}/${method})\n  params=${JSON.stringify(params)}\n  type=${resultType} ${resultPreview}`,
-              );
               sendResponse({ result });
             } catch (error) {
               const rejection =
@@ -1361,21 +1521,11 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
                 sendResponse(rejection);
                 break;
               }
-              if (chain !== 'solana')
-                console.log(
-                  `[HANDOFF] BEX → content script (${chain}/${method}) ERROR\n  params=${JSON.stringify(params)}\n  error=`,
-                  error,
-                );
               sendResponse({ error: await formatUserError(error) });
             }
           } else {
             sendResponse({ error: 'Invalid request: missing method' });
           }
-          break;
-        }
-
-        case 'GET_KEEPKEY_STATE': {
-          sendResponse({ state: KEEPKEY_STATE, connection: wallet.getConnectionState() });
           break;
         }
 
@@ -1535,6 +1685,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
         }
 
         case 'SET_ASSET_CONTEXT': {
+          const generation = balanceWalletGeneration;
           const { asset } = message;
           if (asset && asset.caip) {
             try {
@@ -1639,11 +1790,16 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
 
               // Update global ADDRESS for EVM signing when account changes
               if (asset.networkId?.startsWith('eip155:') && asset.address) {
+                if (
+                  typeof asset.address !== 'string' ||
+                  !asset.pubkeys.some((pk: any) => pk.address?.toLowerCase() === asset.address.toLowerCase())
+                )
+                  throw Error('Wallet changed');
                 await setEvmAddress(asset.address, true);
-                console.log(tag, 'Updated global ADDRESS to:', ADDRESS);
               }
 
               // Store in assetContextStorage for GET_ASSET_CONTEXT
+              if (generation !== balanceWalletGeneration) throw Error('Wallet changed');
               await assetContextStorage.updateContext(asset);
 
               // If eip155 then set web3 provider
@@ -1759,13 +1915,17 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
                 if (ctxNote) {
                   chosen = scoped.find((pk: any) => pk.note === ctxNote);
                 }
-                if (!chosen && ctxScriptType) {
-                  chosen = scoped.find((pk: any) => pk.script_type === ctxScriptType);
+                if (!ctxNote && ctxScriptType) {
+                  chosen = scoped.find(
+                    (pk: any) =>
+                      pk.script_type === ctxScriptType &&
+                      ((ctx as any).accountIndex == null || pk.accountIndex === (ctx as any).accountIndex),
+                  );
                 }
-                if (!chosen && (ctx as any).accountIndex !== undefined) {
+                if (!ctxNote && !ctxScriptType && (ctx as any).accountIndex !== undefined) {
                   chosen = scoped.find((pk: any) => pk.accountIndex === (ctx as any).accountIndex);
                 }
-                if (!chosen) chosen = scoped[0];
+                if (!ctxNote && !ctxScriptType && (ctx as any).accountIndex === undefined) chosen = scoped[0];
               }
             }
 
@@ -1779,8 +1939,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
             sendResponse({ pubkeyContext: chosen });
           } catch (e) {
             console.error('GET_PUBKEY_CONTEXT failed:', e);
-            const pubkeys = wallet.getPubkeys();
-            sendResponse({ pubkeyContext: pubkeys[0] ?? null });
+            sendResponse({ pubkeyContext: null });
           }
           break;
         }
@@ -1838,10 +1997,15 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
             // caller asked for. Raw pubkey objects use snake_case
             // `script_type`, matching chainConfig.ts and the SDK request
             // shape; do not rename them here.
-            const match =
-              (note && scoped.find((pk: any) => pk.note === note)) ||
-              (scriptType && scoped.find((pk: any) => pk.script_type === scriptType)) ||
-              scoped[0];
+            const match = note
+              ? scoped.find((pk: any) => pk.note === note)
+              : scriptType
+                ? scoped.find((pk: any) => pk.script_type === scriptType)
+                : scoped[0];
+            if (!match) {
+              sendResponse({ error: 'Account changed. Reopen Receive.' });
+              break;
+            }
             const xpub: string | undefined = match.pubkey || match.master;
             if (!xpub) {
               sendResponse({ error: 'No xpub on pubkey entry' });
@@ -2311,7 +2475,11 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
             // Drop a hydrated last-good cache that belongs to a different wallet
             // (different device, or a different passphrase on the same device)
             // once the connected wallet's pubkeys are known.
-            if (cacheFromHydrate && wallet.isInitialized() && walletFingerprint() !== hydratedFingerprint) {
+            if (cacheFromHydrate && !wallet.isInitialized()) {
+              sendResponse({ balances: [] });
+              break;
+            }
+            if (cacheFromHydrate && walletFingerprint() !== hydratedFingerprint) {
               // Drop a hydrated cache that doesn't match the connected wallet —
               // including a legacy entry with no fingerprint (untrusted).
               cachedBalances = [];
@@ -2348,6 +2516,8 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
         }
 
         case 'REFRESH_ALL_BALANCES': {
+          if (wallet.isInitialized() && !displayPending) await checkCachedWallet(true);
+          const generation = balanceWalletGeneration;
           // Force a fresh Hive fetch too so an explicit refresh updates it.
           // Inject HIVE + HBD (when held), same as the passive GET_APP_BALANCES
           // path — otherwise refresh would drop the HBD row until the next poll.
@@ -2360,6 +2530,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
             : [];
           const moneroRefreshed = await getMoneroUiRows();
           const mergeHive = (rows: any[]) => {
+            if (generation !== balanceWalletGeneration) return [];
             const b = moneroRefreshed ? [...rows, moneroRefreshed.balance] : rows;
             return hiveRefreshInject.length
               ? [...b.filter((x: any) => x.networkId !== HIVE_NETWORK_ID), ...hiveRefreshInject]
@@ -2621,7 +2792,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: any, sendResponse: a
               hasCached,
               deviceInfo,
               cacheEnabled,
-              isViewOnlyMode: hasCached && !wallet.isInitialized(),
+              isViewOnlyMode: hasCached && !wallet.isDeviceConnected(),
             });
           } catch (error) {
             sendResponse({ error: 'Failed to get cache status' });

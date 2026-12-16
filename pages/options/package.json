@@ -1,6 +1,6 @@
 {
   "name": "@extension/options",
-  "version": "0.0.42",
+  "version": "0.0.43",
   "description": "chrome extension - options",
   "private": true,
   "sideEffects": true,

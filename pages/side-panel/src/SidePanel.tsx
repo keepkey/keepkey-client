@@ -1,5 +1,7 @@
 import { RequestIssue } from './approval/RequestIssue';
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
+import { flushSync } from 'react-dom';
+import { watchPanelWallet, type PanelConnection } from './panelWallet';
 import {
   useDisclosure,
   Flex,
@@ -21,7 +23,7 @@ import {
   DrawerBody,
   useToast,
 } from '@chakra-ui/react';
-import { ArrowUpIcon, ArrowDownIcon, ChevronLeftIcon, RepeatIcon } from '@chakra-ui/icons';
+import { ArrowUpIcon, ArrowDownIcon, ChevronLeftIcon, CloseIcon, RepeatIcon, WarningIcon } from '@chakra-ui/icons';
 import { withErrorBoundary, withSuspense, groupAllocationByAsset, pickPendingEvent } from '@extension/shared';
 import { archiveRequest } from './approval/archiveRequest';
 import { requestStorage } from '@extension/storage';
@@ -77,10 +79,64 @@ const useDrawerFocus = (isOpen: boolean) => {
 };
 
 const SidePanel = () => {
+  const [connection, setConnection] = useState<PanelConnection | null>({
+    keepkeyState: null,
+    deviceLocked: false,
+    devicePresent: false,
+  });
+  const [addressMismatch, setAddressMismatch] = useState(false);
+  useLayoutEffect(
+    () =>
+      watchPanelWallet((next, mismatch) => {
+        // Drop the entire wallet tree (including portal drawers and QR codes)
+        // before another state=5 can arrive in the same React batch. The
+        // worker owns the refresh. Wait for its status before reading again.
+        if (next === null) {
+          flushSync(() => {
+            if (mismatch) setAddressMismatch(true);
+            setConnection(null);
+          });
+        } else setConnection(next);
+      }),
+    [],
+  );
+
+  const caution = addressMismatch ? (
+    <Flex role="alert" align="center" gap={2} py={2} px={3} bg="kk.surface" color="kk.warn" borderRadius="md">
+      <WarningIcon />
+      <Text fontSize="sm" flex={1}>
+        <strong>Address mismatch.</strong> Do not use the previous address. Check your wallet and compare a fresh
+        address on KeepKey.
+      </Text>
+      <IconButton
+        aria-label="Dismiss address warning"
+        size="sm"
+        variant="ghost"
+        icon={<CloseIcon />}
+        onClick={() => setAddressMismatch(false)}
+      />
+    </Flex>
+  ) : null;
+  if (connection === null) {
+    return (
+      <Flex direction="column" align="center" justify="center" h="100vh" gap={3} role="status">
+        {caution}
+        <Spinner color="kk.accent" />
+        <Text>Updating wallet…</Text>
+      </Flex>
+    );
+  }
+  return <WalletPanel {...connection} caution={caution} />;
+};
+
+const WalletPanel = ({
+  keepkeyState,
+  deviceLocked,
+  devicePresent,
+  caution,
+}: PanelConnection & { caution: React.ReactNode }) => {
   const [balances, setBalances] = useState<any[]>([]);
   const [totalUsdBalance, setTotalUsdBalance] = useState<number>(0);
-  const [keepkeyState, setKeepkeyState] = useState<number | null>(null);
-  const [deviceLocked, setDeviceLocked] = useState(false);
   const [transactionContext, setTransactionContext] = useState<any>(null);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -327,13 +383,9 @@ const SidePanel = () => {
     };
   }, [fetchPendingEvent]);
 
-  // Listen for state changes and external asset context updates (e.g. dApp wallet_addEthereumChain)
+  // Listen for external asset context updates (e.g. dApp wallet_addEthereumChain)
   useEffect(() => {
     const messageListener = (message: any) => {
-      if (message.type === 'KEEPKEY_STATE_CHANGED' && message.state !== undefined) {
-        setKeepkeyState(message.state);
-        if (message.connection) setDeviceLocked(!!message.connection.deviceLocked);
-      }
       if (message.type === 'TRANSACTION_CONTEXT_UPDATED' && message.id) {
         setTransactionContext(message.id);
       }
@@ -470,6 +522,7 @@ const SidePanel = () => {
   if (pendingEvent) {
     return (
       <Flex direction="column" width="100%" height="100vh" bg="kk.bg" overflowY="auto" p={4}>
+        {caution}
         {/* Each approval owns transient UI state (device prompt, error, txid page).
             Force a fresh instance when the queue advances so a completed send's
             txid screen cannot cover the next request (for example Uniswap's
@@ -500,9 +553,12 @@ const SidePanel = () => {
         pb={2}
         flexShrink={0}
         overflow="visible">
+        {caution}
         <NetworkAccountHeader
           keepkeyState={keepkeyState}
+          showAddressCheck={!isReceiveOpen && !transactionContext && !isSendOpen}
           deviceLocked={deviceLocked}
+          devicePresent={devicePresent}
           isRefreshing={isRefreshing}
           onSettingsOpen={onSettingsOpen}
           onHome={handleGoHome}
@@ -700,7 +756,7 @@ const SidePanel = () => {
               zIndex={2}
             />
             <Box pt={10} h="full">
-              <Receive onClose={onReceiveClose} balances={balances} />
+              <Receive onClose={onReceiveClose} balances={balances} devicePresent={devicePresent} />
             </Box>
           </DrawerBody>
         </DrawerContent>

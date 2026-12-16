@@ -34,6 +34,7 @@ export class KeepKeyBitcoinWallet {
   readonly chains = ['bitcoin:mainnet'] as const;
 
   #accounts: WalletAccount[] = [];
+  #session = 0;
   readonly #listeners = new Set<ChangeListener>();
 
   constructor(
@@ -79,22 +80,53 @@ export class KeepKeyBitcoinWallet {
     },
   };
 
+  resetAccounts(): void {
+    // Invalidate even an initial connect that has not returned yet.
+    this.#session++;
+    if (!this.#accounts.length) return;
+    this.#accounts = [];
+    this.#emitChange();
+  }
+
+  #emitChange() {
+    this.#listeners.forEach(listener => {
+      try {
+        listener({ accounts: this.#accounts });
+      } catch {
+        // A page listener must not interrupt the other providers' reset.
+      }
+    });
+  }
+
+  #checkSession(session: number) {
+    if (session !== this.#session)
+      throw toProviderError({ code: 4100, message: 'Bitcoin wallet changed. Connect again.' });
+  }
+
   async #connect(): Promise<BitcoinAddress[]> {
-    const rows: { address: string; publicKey: string }[] = await this.#rpc('bitcoin_connect', []);
-    const addresses = rows.map(r => ({
-      address: r.address,
-      publicKey: hexToBytes(r.publicKey),
-      purpose: 'payment' as const,
-      addressType: 'p2wpkh' as const,
-    }));
-    this.#accounts = addresses.map(a => ({
-      address: a.address,
-      publicKey: a.publicKey,
-      chains: this.chains,
-      features: ['bitcoin:signTransaction'],
-    }));
-    this.#listeners.forEach(l => l({ accounts: this.#accounts }));
-    return addresses;
+    const session = this.#session;
+    try {
+      const rows: { address: string; publicKey: string }[] = await this.#rpc('bitcoin_connect', []);
+      this.#checkSession(session);
+      const addresses = rows.map(r => ({
+        address: r.address,
+        publicKey: hexToBytes(r.publicKey),
+        purpose: 'payment' as const,
+        addressType: 'p2wpkh' as const,
+      }));
+      this.#accounts = addresses.map(a => ({
+        address: a.address,
+        publicKey: a.publicKey,
+        chains: this.chains,
+        features: ['bitcoin:signTransaction'],
+      }));
+      this.#emitChange();
+      this.#checkSession(session);
+      return addresses;
+    } catch (error) {
+      if (session === this.#session) this.resetAccounts();
+      throw error;
+    }
   }
 
   #rpc(method: string, params: any[]): Promise<any> {

@@ -143,7 +143,7 @@ export class KeepKeySolanaProvider {
   readonly #listeners = new Map<EventName, Set<Function>>();
 
   #publicKey: PublicKeyLike | null = null;
-  #cachedAddress: string | null = null;
+  #session = 0;
 
   // Identity flags. `isPhantom` is the impersonation that legacy
   // wallet-adapter-phantom dApps gate on; it is only ever set because the
@@ -153,23 +153,6 @@ export class KeepKeySolanaProvider {
 
   constructor(walletRequest: WalletRequestFn) {
     this.#walletRequest = walletRequest;
-
-    // Restore cached address from a previous session for an instant connect.
-    // Shares the same cache key as the Wallet Standard wallet.
-    try {
-      const cached = localStorage.getItem('keepkey-solana');
-      if (cached) {
-        const { address } = JSON.parse(cached);
-        if (address && typeof address === 'string') this.#cachedAddress = address;
-      }
-    } catch {
-      /* ignore */
-    }
-
-    // Silent pre-fetch of the address (no popup) so connect() resolves
-    // instantly. Does NOT mark the provider connected — dApps must call
-    // connect() to transition state, matching Phantom's contract.
-    this.#silentConnect();
   }
 
   get publicKey(): PublicKeyLike | null {
@@ -183,22 +166,38 @@ export class KeepKeySolanaProvider {
   // ---- Connection ----
 
   async connect(_opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: PublicKeyLike }> {
-    if (this.#publicKey) return { publicKey: this.#publicKey };
-    const address: string = this.#cachedAddress || (await this.#rpc('solana_connect', []));
-    if (!address) throw new Error('Failed to connect to KeepKey');
-    this.#setConnected(address);
-    return { publicKey: this.#publicKey! };
+    // A tab can outlive the service worker that detected a device change.
+    // Re-check on explicit connect even when this provider was already connected.
+    const session = this.#session;
+    try {
+      const address = await this.#rpc('solana_connect', []);
+      if (session !== this.#session) throw new Error('Solana wallet changed. Connect again.');
+      if (!address || typeof address !== 'string') throw new Error('Failed to connect to KeepKey');
+      if (this.#publicKey?.toBase58() === address) return { publicKey: this.#publicKey };
+      const publicKey = makePublicKey(address);
+      const replacing = this.#publicKey !== null;
+      if (replacing) this.#session++;
+      this.#publicKey = publicKey;
+      this.#emit(replacing ? 'accountChanged' : 'connect', publicKey);
+      if (this.#publicKey !== publicKey) throw new Error('Solana wallet changed. Connect again.');
+      return { publicKey };
+    } catch (error) {
+      if (session === this.#session) this.resetAccounts();
+      throw error;
+    }
+  }
+
+  // Local only. A device switch must not send a dApp cancellation for the new wallet.
+  resetAccounts(): void {
+    this.#session++;
+    if (!this.#publicKey) return;
+    this.#publicKey = null;
+    this.#emit('disconnect');
   }
 
   async disconnect(): Promise<void> {
+    this.resetAccounts();
     await this.#rpc('solana_disconnect', []).catch(() => {});
-    this.#publicKey = null;
-    try {
-      localStorage.removeItem('keepkey-solana');
-    } catch {
-      /* ignore */
-    }
-    this.#emit('disconnect');
   }
 
   // ---- Signing ----
@@ -207,9 +206,13 @@ export class KeepKeySolanaProvider {
     message: Uint8Array,
     _display?: 'utf8' | 'hex',
   ): Promise<{ signature: Uint8Array; publicKey: PublicKeyLike }> {
-    await this.#ensureConnected();
-    const sigArray: number[] = await this.#rpc('solana_signMessage', [Array.from(message)]);
-    return { signature: new Uint8Array(sigArray), publicKey: this.#publicKey as PublicKeyLike };
+    const publicKey = this.#publicKey ?? (await this.connect()).publicKey;
+    const sigArray: number[] = await this.#rpc('solana_signMessage', [
+      Array.from(message),
+      { accountAddress: publicKey.toBase58() },
+    ]);
+    if (this.#publicKey !== publicKey) throw new Error('Solana wallet changed during approval');
+    return { signature: new Uint8Array(sigArray), publicKey };
   }
 
   async signTransaction<T = any>(transaction: T): Promise<T> {
@@ -217,8 +220,7 @@ export class KeepKeySolanaProvider {
   }
 
   async signAllTransactions<T = any>(transactions: T[]): Promise<T[]> {
-    await this.#ensureConnected();
-    const connected = this.#publicKey!;
+    const connected = this.#publicKey ?? (await this.connect()).publicKey;
     const address = connected.toBase58();
     const batch = transactions.map(tx => {
       const bytes = serializeForSigning(tx);
@@ -254,13 +256,14 @@ export class KeepKeySolanaProvider {
     transaction: any,
     _options?: any,
   ): Promise<{ signature: string; publicKey: PublicKeyLike }> {
-    await this.#ensureConnected();
+    const publicKey = this.#publicKey ?? (await this.connect()).publicKey;
     const bytes = serializeForSigning(transaction);
     const signature: string = await this.#rpc('solana_signAndSendTransaction', [
       Array.from(bytes),
-      { accountAddress: this.#publicKey!.toBase58() },
+      { accountAddress: publicKey.toBase58() },
     ]);
-    return { signature, publicKey: this.#publicKey as PublicKeyLike };
+    // Preserve a submission receipt with the original signer even if the wallet changed.
+    return { signature, publicKey };
   }
 
   // Generic dispatcher for dApps that drive the provider via request().
@@ -317,38 +320,6 @@ export class KeepKeySolanaProvider {
         // swallow listener errors
       }
     });
-  }
-
-  #setConnected(address: string) {
-    this.#publicKey = makePublicKey(address);
-    this.#cachedAddress = address;
-    try {
-      localStorage.setItem('keepkey-solana', JSON.stringify({ address }));
-    } catch {
-      /* ignore */
-    }
-    this.#emit('connect', this.#publicKey);
-  }
-
-  async #ensureConnected() {
-    if (this.#publicKey) return;
-    await this.connect();
-  }
-
-  async #silentConnect() {
-    try {
-      const address: string = await this.#rpc('solana_connect', []);
-      if (address && typeof address === 'string') {
-        this.#cachedAddress = address;
-        try {
-          localStorage.setItem('keepkey-solana', JSON.stringify({ address }));
-        } catch {
-          /* ignore */
-        }
-      }
-    } catch {
-      // Vault not ready or device disconnected — connect() will retry later.
-    }
   }
 
   #rpc(method: string, params: any[]): Promise<any> {

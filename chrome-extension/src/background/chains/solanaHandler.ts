@@ -84,6 +84,9 @@ const cachedAddresses = new Map<number, string>();
 
 /** Reset cached state (call when device disconnects or wallet re-inits) */
 let solanaSession = 0;
+function assertSolanaSession(session: number) {
+  if (session !== solanaSession) throw createProviderRpcError(4100, 'Solana wallet changed. Review again.');
+}
 // Only a browser-identified side panel can cancel an in-flight order.
 // Remove the handle before submitting. The provider may already have it.
 const activeOrders = new Map<string, { controller: AbortController; origin?: string }>();
@@ -131,6 +134,7 @@ export async function prefetchSolanaPubkey(): Promise<void> {
  * account — a single account's derivation failure doesn't block the others.
  */
 export async function prefetchSolanaAccounts(): Promise<void> {
+  const session = solanaSession;
   let indices: number[] = [0];
   try {
     indices = await accountsByNetworkStorage.getAccounts(SOLANA_NETWORK_ID);
@@ -138,6 +142,7 @@ export async function prefetchSolanaAccounts(): Promise<void> {
     /* fall back to account 0 only */
   }
   for (const idx of indices) {
+    if (session !== solanaSession) return;
     try {
       await getSolanaAddress(idx);
     } catch {
@@ -327,9 +332,11 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
   }
 
   // Not cached — need the device.
+  const session = solanaSession;
   if (!wallet.isDeviceConnected() && !foreground) {
     // Try one probe in case device was plugged in after start
     const reachable = await wallet.probeDevice();
+    assertSolanaSession(session);
     if (!reachable) {
       throw createProviderRpcError(
         -32603,
@@ -341,6 +348,7 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
   const sdk = wallet.getSdk();
   const address_n = solanaAddressN(accountIndex);
   const result = await readFromVault(sdk, '/addresses/solana', { address_n }, foreground);
+  assertSolanaSession(session);
 
   const address = result.address || result;
   if (!address || typeof address !== 'string') {
@@ -367,6 +375,7 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
     console.warn(TAG, 'Could not cache Solana address');
   }
 
+  assertSolanaSession(session);
   return address;
 }
 
@@ -524,7 +533,7 @@ async function buildTxApprovalEvent(requestInfo: any, method: string, params: an
   }
   const owner = await getSolanaAddress(accountIndex, true);
   const checkSession = () => {
-    if (session !== solanaSession) throw createProviderRpcError(4100, 'Solana wallet changed. Review again.');
+    assertSolanaSession(session);
     if (order) checkOrderDeadline(order);
   };
   checkSession();

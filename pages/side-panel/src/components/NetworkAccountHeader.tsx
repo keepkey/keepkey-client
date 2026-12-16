@@ -9,10 +9,13 @@ import { getChainFamily, buildNetworkList, buildAccountList, supportsMultiAccoun
 import NetworkDropdown from './header/NetworkDropdown';
 import AccountDropdown from './header/AccountDropdown';
 import AddNetworkModal from './header/AddNetworkModal';
+import { HeaderAddressCheck, ShowAddress } from './ShowAddress';
 
 const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
   keepkeyState,
+  showAddressCheck = true,
   deviceLocked,
+  devicePresent,
   isRefreshing,
   onSettingsOpen,
   onRefresh,
@@ -51,6 +54,8 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
   );
 
   const canAddAccount = supportsMultiAccount(selectedNetworkId);
+  const activeAccount = accounts.find(account => account.key === selectedAccountKey);
+  const primaryEth = pubkeys.find(pk => pk.networks?.includes('eip155:*') && (pk.accountIndex ?? 0) === 0);
 
   // Fetch pubkeys + persisted state
   const fetchPubkeys = useCallback(() => {
@@ -333,7 +338,12 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
             v2 retires the gradient shield (KEEPKEY_STYLE.md §0) — an 8px LED
             plus a mono label says which device and what state in one line,
             and leaves the header room for the chain/account pills. */}
-        <DeviceReadout state={keepkeyState} deviceLocked={deviceLocked} onClick={onHome} />
+        <DeviceReadout
+          state={keepkeyState}
+          deviceLocked={deviceLocked}
+          devicePresent={devicePresent}
+          onClick={onHome}
+        />
 
         {/* Spacer — the header is `minmax(0,1fr) auto` (readout | icons). The
             chain/account pills deliberately do NOT live here; see the sub-bar
@@ -395,7 +405,19 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
         </Flex>
       )}
 
-      {/* Add Network Modal */}
+      {showAddressCheck && isPaired && hasAssetContext && selectedNetworkId && activeAccount?.pubkey && (
+        <HeaderAddressCheck networkId={selectedNetworkId} row={activeAccount.pubkey} devicePresent={devicePresent} />
+      )}
+      {showAddressCheck && isPaired && !hasAssetContext && primaryEth?.address && (
+        <ShowAddress
+          networkId="eip155:1"
+          row={primaryEth}
+          address={primaryEth.address}
+          devicePresent={devicePresent}
+          label="Show ETH account 0 on KeepKey"
+        />
+      )}
+
       <AddNetworkModal isOpen={isNetworkModalOpen} onClose={onNetworkModalClose} onSubmit={handleAddNetwork} />
     </Box>
   );

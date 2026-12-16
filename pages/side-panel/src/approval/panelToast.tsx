@@ -15,6 +15,8 @@ export function balanceIssue(error: unknown): Issue {
 // Only the side panel's own titles select copy. Never display RPC bodies,
 // provider instructions or raw exceptions from a toast's description.
 const guidance = new Map<string, string>([
+  ['Couldn’t load the active wallet', 'Connect and unlock your KeepKey in Vault, then try again.'],
+  ['Could not confirm wallet data was cleared', 'Some cached accounts may remain. Retry before using another KeepKey.'],
   ["Couldn't switch network", 'Check the selected network in KeepKey Desktop before sending funds.'],
   ['Error switching account', 'Select the account again and verify the receive address on your device.'],
   ['Failed to add account', 'Check the network and your device connection, then try adding the account again.'],

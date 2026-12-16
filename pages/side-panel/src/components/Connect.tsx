@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import axios from 'axios';
 import { Button, Card, Stack, Text, Box, Spinner } from '@chakra-ui/react';
 import { SpinningDevice } from './SpinningDevice';
 
@@ -15,7 +14,10 @@ const Connect: React.FC<ConnectProps> = ({ setIsConnecting }) => {
   useEffect(() => {
     const interval = setInterval(async () => {
       try {
-        const response = await axios.get('http://localhost:1646/docs');
+        const response = await fetch('http://localhost:1646/api/health', {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(3000),
+        });
         if (response.status === 200) {
           clearInterval(interval);
           connectKeepkey();

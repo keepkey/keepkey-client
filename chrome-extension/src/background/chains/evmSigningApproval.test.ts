@@ -167,3 +167,55 @@ it('can sign the approved fields when the initial report was unavailable', async
   expect(Transaction.from(signed).data).toBe('0xab');
   expect(mock.updateEventById.mock.calls[0][1].clearSignVerification).toBe('unverified');
 });
+
+describe('wallet identity during message and panel approvals', () => {
+  const data = {
+    types: { Notice: [{ name: 'notice', type: 'string' }] },
+    primaryType: 'Notice',
+    domain: { chainId: 1 },
+    message: { notice: 'Test' },
+  };
+  const typed = (signer = key.address) =>
+    handleEthereumRequest('eth_signTypedData_v4', [signer, data], {}, key.address, null, approve, () => activeAccount);
+  const panelSend = () => handle('transfer', { caip: 'eip155:1/slip44:60', recipient: to, amount: '0.1' });
+
+  it('uses the known account path for a typed message', async () => {
+    mock.signViaVault.mockResolvedValue({ address: key.address, signature: '0xsig' });
+    await expect(typed()).resolves.toBe('0xsig');
+    expect(mock.signViaVault).toHaveBeenCalledWith('/eth/sign-typed-data', {
+      address: key.address,
+      addressNList: [0x8000002c, 0x8000003c, 0x80000002, 0, 0],
+      typedData: data,
+    });
+  });
+
+  it('rejects a site retry that still names the previous wallet', async () => {
+    await expect(typed(to)).rejects.toMatchObject({ code: 4100 });
+    expect(mock.addEvent).not.toHaveBeenCalled();
+    expect(mock.signViaVault).not.toHaveBeenCalled();
+  });
+
+  it.each(['typed data', 'panel transfer'])('refuses a missing key instead of signing %s on account 0', async kind => {
+    approve.mockImplementation(async () => {
+      mock.getPubkeys.mockReturnValue([{ networks: ['eip155:*'], address: to, accountIndex: 0 }]);
+      return { success: true };
+    });
+    await expect(kind === 'typed data' ? typed() : panelSend()).rejects.toMatchObject({ code: 4100 });
+    expect(approve).toHaveBeenCalledOnce();
+    expect(mock.signViaVault).not.toHaveBeenCalled();
+    expect(rpc.broadcastTransaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a typed signature received after changing accounts', async () => {
+    mock.signViaVault.mockImplementation(async () => {
+      activeAccount = to;
+      return { address: key.address, signature: '0xsig' };
+    });
+    await expect(typed()).rejects.toMatchObject({ code: 4100 });
+  });
+
+  it('rejects a typed signature returned for a different wallet', async () => {
+    mock.signViaVault.mockResolvedValue({ address: to, signature: '0xsig' });
+    await expect(typed()).rejects.toMatchObject({ code: 4100 });
+  });
+});

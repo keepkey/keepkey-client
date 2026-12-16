@@ -23,7 +23,6 @@ import {
 } from '@chakra-ui/react';
 import { CheckIcon } from '@chakra-ui/icons';
 import { useState, useEffect } from 'react';
-import axios from 'axios';
 
 interface TransactionRequest {
   from: string;

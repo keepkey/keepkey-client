@@ -255,10 +255,17 @@ const Transaction = ({
     }
   };
 
-  const handleCancel = () => {
+  const handleCancel = async () => {
     if (event.jupiterZ) {
       // Only stop this order. A request already submitted must settle.
       chrome.runtime.sendMessage({ type: 'CANCEL_JUPITERZ', eventId: event.id }).catch(() => {});
+      return;
+    }
+    try {
+      await archiveRequest(event.id);
+    } catch {
+      // A restart would hide a request whose result has not reached history.
+      setLiveIssue({ error: 'Could not save request history', kind: 'interrupted' });
       return;
     }
     cancelRequest();

@@ -5,6 +5,9 @@ import { fetchPortfolioEntries } from './portfolioBalances';
 const eth = { address: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', networks: ['eip155:1'] };
 vi.mock('./wallet', () => ({
   init: vi.fn(),
+  onWalletInvalidated: vi.fn(),
+  activeDeviceId: async () => null,
+  cachedWalletChanged: async () => false,
   isInitialized: () => true,
   isDeviceConnected: () => true,
   getConnectionState: () => ({}),
