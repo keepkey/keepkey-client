@@ -4,7 +4,10 @@ import { FaEyeSlash, FaEye } from 'react-icons/fa';
 import { customTokensStorageApi, type CustomToken } from '@extension/storage';
 import { CustomTokenDialog } from './CustomTokenDialog';
 import { AssetIcon } from './AssetIcon';
-import { badgeNetworkFor } from '@extension/shared';
+import { accountBalances, badgeNetworkFor } from '@extension/shared';
+import type { BalanceRow } from './portfolio';
+
+type TokenRow = BalanceRow & { balance: string };
 
 interface TokensProps {
   asset: any;
@@ -68,12 +71,10 @@ export const Tokens = ({ asset, networkId }: TokensProps) => {
           const effectiveNetworkId = networkId || asset?.networkId;
 
           // Filter tokens for the current network
-          const networkTokens = response.balances.filter(
-            (balance: any) =>
-              balance.networkId === effectiveNetworkId &&
-              balance.token === true &&
-              parseFloat(balance.balance || '0') > 0,
-          );
+          const networkTokens = accountBalances<TokenRow>(
+            { ...asset, networkId: effectiveNetworkId },
+            response.balances,
+          ).filter(balance => balance.token === true && parseFloat(balance.balance || '0') > 0);
 
           // Sort by USD value
           networkTokens.sort((a: any, b: any) => {
@@ -139,6 +140,8 @@ export const Tokens = ({ asset, networkId }: TokensProps) => {
           contractAddress: token.contractAddress,
           decimals: token.decimals,
           token: true,
+          address: asset?.address,
+          note: asset?.note,
           pubkeys: asset?.pubkeys || [],
           accountIndex: asset?.accountIndex,
         },

@@ -133,7 +133,6 @@ const createEventStorage = (key: string): EventStorage => {
       const tag = TAG + ' | addEvent | ';
       try {
         const eventWithTimestamp = { ...event, timestamp: new Date().toISOString() };
-        console.log(tag, 'Adding event:', eventWithTimestamp);
         await storage.set(prev => [...prev, eventWithTimestamp]);
         const savedEvents = await storage.get();
         const isSaved = savedEvents ? savedEvents.some(e => e.id === eventWithTimestamp.id) : false;
@@ -146,16 +145,12 @@ const createEventStorage = (key: string): EventStorage => {
       }
     },
     getEvents: async () => {
-      const tag = TAG + ' | getEvents | ';
       const events = await storage.get();
-      console.log(tag, 'Retrieved events:', events);
       return events;
     },
     getEventById: async (id: string): Promise<Event | null> => {
-      const tag = TAG + ' | getEventById | ';
       const events = await storage.get();
       const event = events ? events.find(event => event.id === id) : null;
-      console.log(tag, `Event with id ${id}:`, event);
       return event || null;
     },
     updateEventById: async (id: string, updatedEvent: Partial<Event>): Promise<boolean> => {
@@ -183,12 +178,10 @@ const createEventStorage = (key: string): EventStorage => {
       }
     },
     removeEventById: async (id: string) => {
-      const tag = TAG + ' | removeEventById | ';
       const events = await storage.get();
       if (events) {
         const updatedEvents = events.filter(event => event.id !== id);
         await storage.set(() => updatedEvents);
-        console.log(tag, `Removed event with id ${id}. Updated events:`, updatedEvents);
       }
     },
     clearEvents: async () => {

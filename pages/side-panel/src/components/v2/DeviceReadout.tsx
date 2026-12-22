@@ -47,7 +47,12 @@ export interface DeviceReadoutModel {
  * state alone can't tell them apart, so the readout names none of them as fact
  * and the hint covers all three.
  */
-export function deviceReadout(state: number | null, deviceLabel?: string, deviceLocked = false): DeviceReadoutModel {
+export function deviceReadout(
+  state: number | null,
+  deviceLabel?: string,
+  deviceLocked = false,
+  devicePresent = true,
+): DeviceReadoutModel {
   // The design shows a real device id ("KK-2A91 · ONLINE"). Until the
   // background reports one, prefixing every state with a constant "KEEPKEY ·"
   // adds width without adding information — and in a 400px header that width
@@ -68,6 +73,14 @@ export function deviceReadout(state: number | null, deviceLabel?: string, device
         ready: false,
       };
     case KeepKeyState.Paired:
+      if (!devicePresent)
+        return {
+          ...dim,
+          color: tokens.accent,
+          label: 'WATCH ONLY',
+          title: 'Viewing saved accounts. Connect your KeepKey to verify addresses.',
+          ready: false,
+        };
       if (deviceLocked)
         return {
           ...dim,
@@ -107,18 +120,19 @@ export function deviceReadout(state: number | null, deviceLabel?: string, device
 interface DeviceReadoutProps {
   state: number | null;
   deviceLocked?: boolean;
+  devicePresent: boolean;
   deviceLabel?: string;
   onClick?: () => void;
 }
 
-export const DeviceReadout = ({ state, deviceLabel, deviceLocked, onClick }: DeviceReadoutProps) => {
-  const m = deviceReadout(state, deviceLabel, deviceLocked);
+export const DeviceReadout = ({ state, deviceLabel, deviceLocked, devicePresent, onClick }: DeviceReadoutProps) => {
+  const m = deviceReadout(state, deviceLabel, deviceLocked, devicePresent);
 
   return (
     <Button
       onClick={onClick}
       title={m.title}
-      aria-label="Home"
+      aria-label={`Home. ${m.title}`}
       variant="unstyled"
       display="flex"
       alignItems="center"

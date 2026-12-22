@@ -12,3 +12,6 @@ pnpm-lock.yaml
 # esbuild-minified build artifact — prettier would un-minify it,
 # bloating the shipped bundle and making diffs noisy every build.
 chrome-extension/public/injected.js
+# The paired Vault replay checks these two shared files byte for byte.
+chrome-extension/src/background/chains/solana-jupiterz.ts
+chrome-extension/src/background/chains/fixtures/jupiterz.json

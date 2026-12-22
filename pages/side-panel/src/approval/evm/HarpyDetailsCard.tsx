@@ -1,3 +1,4 @@
+import { IssueNotice } from '../RequestIssue';
 import {
   Box,
   Heading,
@@ -22,7 +23,6 @@ import {
 } from '@chakra-ui/react';
 import { CheckIcon } from '@chakra-ui/icons';
 import { useState, useEffect } from 'react';
-import axios from 'axios';
 
 interface TransactionRequest {
   from: string;
@@ -170,10 +170,13 @@ export default function ContractDetailsCard({ transaction }: ContractDetailsCard
             <Spinner size="lg" />
           </Flex>
         ) : apiResponse?.error ? (
-          <Alert status="error" borderRadius="md">
-            <AlertIcon />
-            {apiResponse.error}
-          </Alert>
+          <IssueNotice
+            issue={{
+              icon: 'blocked',
+              title: 'Analysis unavailable',
+              description: 'Harpie couldn’t check this request. Reject it if you can’t verify the details.',
+            }}
+          />
         ) : (
           <>
             {/* Recommended Action Box or Warning Alert */}

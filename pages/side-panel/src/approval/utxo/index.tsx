@@ -1,19 +1,5 @@
-import {
-  Button,
-  Card,
-  Flex,
-  Spinner,
-  Stack,
-  Tabs,
-  TabList,
-  TabPanels,
-  Tab,
-  TabPanel,
-  Divider,
-  Text,
-  Icon,
-} from '@chakra-ui/react';
-import { WarningIcon } from '@chakra-ui/icons';
+import { RequestIssue } from '../RequestIssue';
+import { Button, Card, Flex, Spinner, Stack, Tabs, TabList, TabPanels, Tab, TabPanel, Divider } from '@chakra-ui/react';
 import React, { useEffect, useState } from 'react';
 import { requestStorage } from '@extension/storage';
 
@@ -41,13 +27,13 @@ export function UtxoTransaction({ transaction: initialTransaction, handleRespons
 
   useEffect(() => {
     const handleMessage = (message: any) => {
-      console.log('Message received:', message);
+      if (message?.eventId && message.eventId !== transaction.id) return;
       if (message.action === 'utxo_build_tx') {
         setTimeout(async () => {
           await fetchTransactionData(transaction.id);
         }, 1000);
       } else if (message.action === 'utxo_build_tx_error') {
-        setErrorMessage('Not enough funds');
+        setErrorMessage(message.error || 'Could not prepare transfer');
         setIsLoading(false);
       }
     };
@@ -82,19 +68,13 @@ export function UtxoTransaction({ transaction: initialTransaction, handleRespons
 
   if (errorMessage) {
     return (
-      <Flex direction="column" alignItems="center" justifyContent="center" height="100vh">
-        <Card padding="6" boxShadow="lg" borderRadius="md">
-          <Flex direction="column" alignItems="center" justifyContent="center">
-            <Icon as={WarningIcon} w={8} h={8} color="yellow.400" />
-            <Text fontSize="xl" fontWeight="bold" mt={4}>
-              {errorMessage}
-            </Text>
-            <Button mt={4} onClick={handleReload}>
-              Exit
-            </Button>
-          </Flex>
-        </Card>
-      </Flex>
+      <RequestIssue
+        error={errorMessage}
+        networkId={transaction.networkId}
+        method={transaction.type}
+        siteUrl={transaction.siteUrl}
+        onClose={() => handleResponse('reject')}
+      />
     );
   }
 
@@ -104,7 +84,7 @@ export function UtxoTransaction({ transaction: initialTransaction, handleRespons
         <Card padding="4" boxShadow="lg" borderRadius="md">
           <Flex direction="column" alignItems="center">
             <Spinner size="xl" />
-            {JSON.stringify(transaction.unsignedTx)}
+
             <p>Transaction ID: {transaction.id}</p>
             {/*<Button mt={4} onClick={() => fetchTransactionData(transaction.id)}>*/}
             {/*  Update*/}

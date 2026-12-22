@@ -111,3 +111,20 @@ describe('connected sites', () => {
     expect(getConnectedSites().some(s => s.origin === '')).toBe(false);
   });
 });
+
+it('keeps Solana wire bytes, signatures and response errors out of the debug log and pending parameters', () => {
+  const method = 'solana_signTransaction';
+  const chain = 'solana';
+  const origin = 'https://dapp.test';
+  const params = ['secret request bytes'];
+  recordProviderCall(
+    entry({ chain, method, params, origin, result: 'secret signature', errorMessage: 'secret error', errorCode: 4001 }),
+  );
+  const key = registerPending({ chain, method, params, id: '1', requestedAt: Date.now(), origin });
+  const log = getLogs({ pattern: method, limit: 1 })[0];
+  expect(log).toMatchObject({ chain, method, errorCode: 4001, origin: '' });
+  const pending = getPendingRequests().find(p => p.key === key);
+  expect(pending?.method).toBe(method);
+  expect(JSON.stringify([log, pending])).not.toContain('secret');
+  settlePending(key);
+});

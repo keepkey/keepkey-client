@@ -38,12 +38,18 @@ const TON_ADDRESS_N = [
   0x80000000 + 0, // 0'
 ];
 
-const TON_NETWORK_ID = 'ton:-239';
+export const TON_NETWORK_ID = 'ton:-239';
 const TON_PUBKEY_NOTE = 'TON account 0';
 
 let cachedAddress: string | null = null;
+let tonSession = 0;
+
+function assertTonSession(session: number) {
+  if (session !== tonSession) throw createProviderRpcError(4100, 'TON wallet changed. Review again.');
+}
 
 export function resetTonState() {
+  tonSession++;
   cachedAddress = null;
 }
 
@@ -86,8 +92,10 @@ export async function getTonAddress(foreground = false): Promise<string> {
     console.warn(TAG, 'Discarding implausible cached TON address:', walletAddress);
   }
 
+  const session = tonSession;
   if (!wallet.isDeviceConnected() && !foreground) {
     const reachable = await wallet.probeDevice();
+    assertTonSession(session);
     if (!reachable) {
       throw createProviderRpcError(
         -32603,
@@ -102,6 +110,7 @@ export async function getTonAddress(foreground = false): Promise<string> {
     { address_n: TON_ADDRESS_N, show_display: false },
     foreground,
   );
+  assertTonSession(session);
   const address = result.address;
   console.log(TAG, '/addresses/ton returned:', address);
   if (!address || typeof address !== 'string') {
@@ -136,6 +145,7 @@ export async function getTonAddress(foreground = false): Promise<string> {
     console.warn(TAG, 'Failed to cache TON address:', e);
   }
 
+  assertTonSession(session);
   return address;
 }
 

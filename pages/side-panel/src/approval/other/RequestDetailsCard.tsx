@@ -1,7 +1,9 @@
+import { IssueNotice } from '../RequestIssue';
 import { useState, useEffect } from 'react';
 import { Box, Divider, Flex, Table, Tbody, Tr, Td, Badge, Avatar, IconButton, Text, Tooltip } from '@chakra-ui/react';
 import { CopyIcon, CheckIcon } from '@chakra-ui/icons';
 import SolanaTxDetails from './SolanaTxDetails';
+import { isSolanaTwoStepTransfer } from '../SolanaTransferSteps';
 
 /**
  * Format a raw integer-string amount into a human-readable decimal using
@@ -121,8 +123,8 @@ export default function RequestDetailsCard({ transaction }: any) {
       }
     };
 
-    fetchAssetContext();
-  }, []);
+    if (!transaction?.jupiterZ) fetchAssetContext();
+  }, [transaction?.jupiterZ]);
 
   // Event-side hints (set by the chain handler) always win; we only
   // fall back to the global asset context when its caip *matches* the
@@ -159,6 +161,19 @@ export default function RequestDetailsCard({ transaction }: any) {
   //     `request[0]` would render "[object Object]" via decodeMessage.
   // dApp Solana transactions: render the background's decode instead of the
   // generic TO/AMOUNT table, which has nothing to show for them ("N/A").
+  if (isSolanaTwoStepTransfer(transaction)) {
+    const fee = transaction.clearSignReport?.simulation?.fee;
+    return (
+      <>
+        {fee?.asset === 'SOL' && typeof fee.amount === 'string' && /^\d{1,20}$/.test(fee.amount) && (
+          <Text fontSize="sm" mb={2}>
+            Network fee {formatAmount(fee.amount, 9)} SOL
+          </Text>
+        )}
+        <SolanaTxDetails summary={transaction.solanaTx} />
+      </>
+    );
+  }
   if (transaction?.type === 'transfer' && transaction?.solanaTx) {
     const { amount, symbol, to, fee } = transaction.summary;
     return (
@@ -171,7 +186,14 @@ export default function RequestDetailsCard({ transaction }: any) {
     );
   }
   if (transaction?.type === 'solana_signTransaction' || transaction?.type === 'solana_signAndSendTransaction') {
-    return <SolanaTxDetails summary={transaction?.solanaTx} error={transaction?.solanaTxError} />;
+    return (
+      <SolanaTxDetails
+        summary={transaction.solanaTx}
+        error={transaction.solanaTxError}
+        vault={unsignedTx}
+        preview={transaction.jupiterPreview}
+      />
+    );
   }
 
   const isSignMessage =
@@ -316,14 +338,13 @@ export default function RequestDetailsCard({ transaction }: any) {
       <div>
         <Flex direction="column" mb={4}>
           {decodeError && (
-            <Box mb={3} p={3} borderWidth="1px" borderColor="red.500" borderRadius="md" bg="red.900">
-              <Text fontWeight="bold" color="red.200">
-                Could not decode this transaction — do not approve unless you trust this site.
-              </Text>
-              <Text fontSize="xs" color="red.200" mt={1} wordBreak="break-all">
-                {decodeError}
-              </Text>
-            </Box>
+            <IssueNotice
+              issue={{
+                icon: 'failed',
+                title: 'Unable to verify this request',
+                description: 'Vault could not decode this transaction. Reject it if you cannot verify the effects.',
+              }}
+            />
           )}
           {!decodeError && blind && (
             <Box mb={3} p={3} borderWidth="1px" borderColor="orange.400" borderRadius="md">

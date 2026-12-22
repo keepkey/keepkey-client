@@ -324,7 +324,7 @@ async function executeTool(tool: string, args: any): Promise<any> {
         version: chrome.runtime.getManifest().version,
         keepkeyState: state,
         keepkeyStateName: KEEPKEY_STATE_NAMES[state] ?? String(state),
-        deviceConnected: state === 2 || state === 3 || state === 5,
+        deviceConnected: wallet.getConnectionState().devicePresent,
         vaultPaired: !!apiKey,
         walletInitialized: wallet.isInitialized(),
         activeEvmNetwork: provider

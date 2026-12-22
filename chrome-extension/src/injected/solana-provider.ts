@@ -20,11 +20,14 @@
  * Transaction handling is duck-typed so we never have to bundle
  * @solana/web3.js: the dApp hands us a `Transaction` or
  * `VersionedTransaction`, we serialize it with its own `serialize()`,
- * sign the bytes via the device, then graft the returned fee-payer
+ * sign the bytes via the device, then graft the selected wallet's
  * signature back onto the original object with its own `addSignature()`.
  */
 
 import type { ChainType } from './types';
+import { checkOrderDeadline, readJupiterZOrder } from '../background/chains/solana-jupiterz';
+import { assertSolanaSignedWire } from '../background/chains/solanaSignedWire';
+import { parseSolanaWire } from '../background/chains/solanaTxSummary';
 import { toProviderError } from './provider-error';
 
 type WalletRequestFn = (
@@ -112,28 +115,23 @@ function serializeForSigning(tx: any): Uint8Array {
   return new Uint8Array(tx.serialize({ requireAllSignatures: false, verifySignatures: false }));
 }
 
-// Extract the fee-payer (signer index 0) signature — the first 64 bytes
-// after the shortvec signature count. For any realistic transaction the
-// count is < 128, so the shortvec prefix is a single byte.
-function extractFeePayerSignature(signed: Uint8Array): Uint8Array {
-  const count = signed[0];
-  if (!count) throw new Error('Signed transaction has no signatures');
-  if (count & 0x80) throw new Error('Unexpected multi-byte signature count');
-  return signed.slice(1, 1 + 64);
+// Match the connected signer in the original bytes and use the dApp's
+// own PublicKey instance when attaching a signature. A sponsored swap's
+// first signature belongs to its maker, even if that slot is still blank.
+function signerKey(tx: any, slot: number, address: string) {
+  const key = isVersionedTransaction(tx)
+    ? (tx.message.staticAccountKeys ?? tx.message.accountKeys)?.[slot]
+    : (tx.signatures?.[slot]?.publicKey ?? (slot === 0 ? tx.feePayer : undefined));
+  if ((key?.toBase58?.() ?? key?.toString?.()) !== address || typeof tx.addSignature !== 'function')
+    throw new Error('The transaction no longer has the connected Solana signer');
+  return key;
 }
 
-// The fee payer is the signer at account index 0. Pull the PublicKey
-// straight off the transaction the dApp gave us so we never construct one.
-function feePayerKey(tx: any): any {
-  if (isVersionedTransaction(tx)) {
-    const keys = tx.message?.staticAccountKeys;
-    if (keys && keys.length) return keys[0];
-    throw new Error('Versioned transaction missing account keys');
+function assertSameWire(expected: Uint8Array, tx: any) {
+  const bytes = serializeForSigning(tx);
+  if (expected.length !== bytes.length || expected.some((b, i) => b !== bytes[i])) {
+    throw new Error('Solana transaction changed during approval');
   }
-  if (tx.feePayer) return tx.feePayer;
-  const sig0 = tx.signatures?.[0];
-  if (sig0?.publicKey) return sig0.publicKey;
-  throw new Error('Legacy transaction missing fee payer');
 }
 
 // ---------- Provider ----------
@@ -145,7 +143,7 @@ export class KeepKeySolanaProvider {
   readonly #listeners = new Map<EventName, Set<Function>>();
 
   #publicKey: PublicKeyLike | null = null;
-  #cachedAddress: string | null = null;
+  #session = 0;
 
   // Identity flags. `isPhantom` is the impersonation that legacy
   // wallet-adapter-phantom dApps gate on; it is only ever set because the
@@ -155,23 +153,6 @@ export class KeepKeySolanaProvider {
 
   constructor(walletRequest: WalletRequestFn) {
     this.#walletRequest = walletRequest;
-
-    // Restore cached address from a previous session for an instant connect.
-    // Shares the same cache key as the Wallet Standard wallet.
-    try {
-      const cached = localStorage.getItem('keepkey-solana');
-      if (cached) {
-        const { address } = JSON.parse(cached);
-        if (address && typeof address === 'string') this.#cachedAddress = address;
-      }
-    } catch {
-      /* ignore */
-    }
-
-    // Silent pre-fetch of the address (no popup) so connect() resolves
-    // instantly. Does NOT mark the provider connected — dApps must call
-    // connect() to transition state, matching Phantom's contract.
-    this.#silentConnect();
   }
 
   get publicKey(): PublicKeyLike | null {
@@ -185,22 +166,38 @@ export class KeepKeySolanaProvider {
   // ---- Connection ----
 
   async connect(_opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: PublicKeyLike }> {
-    if (this.#publicKey) return { publicKey: this.#publicKey };
-    const address: string = this.#cachedAddress || (await this.#rpc('solana_connect', []));
-    if (!address) throw new Error('Failed to connect to KeepKey');
-    this.#setConnected(address);
-    return { publicKey: this.#publicKey! };
+    // A tab can outlive the service worker that detected a device change.
+    // Re-check on explicit connect even when this provider was already connected.
+    const session = this.#session;
+    try {
+      const address = await this.#rpc('solana_connect', []);
+      if (session !== this.#session) throw new Error('Solana wallet changed. Connect again.');
+      if (!address || typeof address !== 'string') throw new Error('Failed to connect to KeepKey');
+      if (this.#publicKey?.toBase58() === address) return { publicKey: this.#publicKey };
+      const publicKey = makePublicKey(address);
+      const replacing = this.#publicKey !== null;
+      if (replacing) this.#session++;
+      this.#publicKey = publicKey;
+      this.#emit(replacing ? 'accountChanged' : 'connect', publicKey);
+      if (this.#publicKey !== publicKey) throw new Error('Solana wallet changed. Connect again.');
+      return { publicKey };
+    } catch (error) {
+      if (session === this.#session) this.resetAccounts();
+      throw error;
+    }
+  }
+
+  // Local only. A device switch must not send a dApp cancellation for the new wallet.
+  resetAccounts(): void {
+    this.#session++;
+    if (!this.#publicKey) return;
+    this.#publicKey = null;
+    this.#emit('disconnect');
   }
 
   async disconnect(): Promise<void> {
+    this.resetAccounts();
     await this.#rpc('solana_disconnect', []).catch(() => {});
-    this.#publicKey = null;
-    try {
-      localStorage.removeItem('keepkey-solana');
-    } catch {
-      /* ignore */
-    }
-    this.#emit('disconnect');
   }
 
   // ---- Signing ----
@@ -209,40 +206,64 @@ export class KeepKeySolanaProvider {
     message: Uint8Array,
     _display?: 'utf8' | 'hex',
   ): Promise<{ signature: Uint8Array; publicKey: PublicKeyLike }> {
-    await this.#ensureConnected();
-    const sigArray: number[] = await this.#rpc('solana_signMessage', [Array.from(message)]);
-    return { signature: new Uint8Array(sigArray), publicKey: this.#publicKey as PublicKeyLike };
+    const publicKey = this.#publicKey ?? (await this.connect()).publicKey;
+    const sigArray: number[] = await this.#rpc('solana_signMessage', [
+      Array.from(message),
+      { accountAddress: publicKey.toBase58() },
+    ]);
+    if (this.#publicKey !== publicKey) throw new Error('Solana wallet changed during approval');
+    return { signature: new Uint8Array(sigArray), publicKey };
   }
 
   async signTransaction<T = any>(transaction: T): Promise<T> {
-    await this.#ensureConnected();
-    const bytes = serializeForSigning(transaction);
-    const signedArray: number[] = await this.#rpc('solana_signTransaction', [Array.from(bytes)]);
-    const signed = new Uint8Array(signedArray);
-    const signature = extractFeePayerSignature(signed);
-    // Graft the device signature back onto the dApp's own object so it can
-    // serialize/broadcast it. Both Transaction and VersionedTransaction
-    // accept a 64-byte Uint8Array here.
-    (transaction as any).addSignature(feePayerKey(transaction), signature);
-    return transaction;
+    return (await this.signAllTransactions([transaction]))[0];
   }
 
   async signAllTransactions<T = any>(transactions: T[]): Promise<T[]> {
-    const out: T[] = [];
-    for (const tx of transactions) {
-      out.push(await this.signTransaction(tx));
+    const connected = this.#publicKey ?? (await this.connect()).publicKey;
+    const address = connected.toBase58();
+    const batch = transactions.map(tx => {
+      const bytes = serializeForSigning(tx);
+      const slot = parseSolanaWire(bytes).signers.indexOf(address);
+      if (slot < 0) throw new Error('This Solana account is not a required signer');
+      const key = signerKey(tx, slot, address);
+      return { tx, key, bytes, slot, order: readJupiterZOrder(bytes) };
+    });
+    const signed: Uint8Array[] = [];
+    const checkBatch = () => {
+      if (this.#publicKey !== connected) throw new Error('Solana wallet changed during approval');
+      for (const item of batch) if (item.order) checkOrderDeadline(item.order);
+    };
+    for (const { bytes } of batch) {
+      checkBatch();
+      const reply = await this.#rpc('solana_signTransaction', [Array.from(bytes), { accountAddress: address }]);
+      const wire = Uint8Array.from(reply as number[]);
+      await assertSolanaSignedWire(bytes, wire, address, false);
+      signed.push(wire);
     }
-    return out;
+    // No partial mutation of the site's objects while another review is pending.
+    checkBatch();
+    for (const { tx, bytes } of batch) assertSameWire(bytes, tx);
+    for (const [i, { tx, slot, key }] of batch.entries()) {
+      const start = 1 + 64 * slot;
+      (tx as any).addSignature(key, signed[i].slice(start, start + 64));
+      assertSameWire(signed[i], tx);
+    }
+    return batch.map(item => item.tx);
   }
 
   async signAndSendTransaction(
     transaction: any,
     _options?: any,
   ): Promise<{ signature: string; publicKey: PublicKeyLike }> {
-    await this.#ensureConnected();
+    const publicKey = this.#publicKey ?? (await this.connect()).publicKey;
     const bytes = serializeForSigning(transaction);
-    const signature: string = await this.#rpc('solana_signAndSendTransaction', [Array.from(bytes)]);
-    return { signature, publicKey: this.#publicKey as PublicKeyLike };
+    const signature: string = await this.#rpc('solana_signAndSendTransaction', [
+      Array.from(bytes),
+      { accountAddress: publicKey.toBase58() },
+    ]);
+    // Preserve a submission receipt with the original signer even if the wallet changed.
+    return { signature, publicKey };
   }
 
   // Generic dispatcher for dApps that drive the provider via request().
@@ -299,38 +320,6 @@ export class KeepKeySolanaProvider {
         // swallow listener errors
       }
     });
-  }
-
-  #setConnected(address: string) {
-    this.#publicKey = makePublicKey(address);
-    this.#cachedAddress = address;
-    try {
-      localStorage.setItem('keepkey-solana', JSON.stringify({ address }));
-    } catch {
-      /* ignore */
-    }
-    this.#emit('connect', this.#publicKey);
-  }
-
-  async #ensureConnected() {
-    if (this.#publicKey) return;
-    await this.connect();
-  }
-
-  async #silentConnect() {
-    try {
-      const address: string = await this.#rpc('solana_connect', []);
-      if (address && typeof address === 'string') {
-        this.#cachedAddress = address;
-        try {
-          localStorage.setItem('keepkey-solana', JSON.stringify({ address }));
-        } catch {
-          /* ignore */
-        }
-      }
-    } catch {
-      // Vault not ready or device disconnected — connect() will retry later.
-    }
   }
 
   #rpc(method: string, params: any[]): Promise<any> {

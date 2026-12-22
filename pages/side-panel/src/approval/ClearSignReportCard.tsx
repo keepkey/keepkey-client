@@ -1,3 +1,4 @@
+import { IssueNotice } from './RequestIssue';
 import React from 'react';
 import { Box, Collapse, Flex, Stack, Text, useDisclosure } from '@chakra-ui/react';
 import { decodedRows, isRiskFinding, tidy } from './clearSignFormat';
@@ -30,26 +31,42 @@ function signedAmount(delta: string, decimals?: number): string {
 }
 
 /** Presentation only: every statement and classification comes from Vault. */
-export default function ClearSignReportCard({ report, error }: { report?: any; error?: string }) {
+export default function ClearSignReportCard({
+  report,
+  error,
+  makerPaysFee = false,
+}: {
+  report?: any;
+  error?: string;
+  makerPaysFee?: boolean;
+}) {
   const details = useDisclosure();
   if (!report && !error) return null;
   if (!report) {
     return (
-      <Surface edge="warn">
-        <Text fontSize="13.5px" fontWeight={600} color={tokens.text}>
-          Human-readable review unavailable
-        </Text>
-        <Muted marginTop="2px">Vault could not produce its ClearSign report. Review the raw request carefully.</Muted>
-        {error && (
-          <Text fontFamily={fonts.mono} fontSize="11px" color={tokens.faint} marginTop="6px" wordBreak="break-word">
-            {error}
-          </Text>
-        )}
-      </Surface>
+      <IssueNotice
+        issue={{
+          icon: 'blocked',
+          title: 'Human-readable review unavailable',
+          description:
+            'KeepKey Desktop couldn’t produce a ClearSign report. Reject this request if you can’t verify what will change.',
+        }}
+      />
     );
   }
 
   const simulation = report.simulation || {};
+  // Vault's Solana RPC fee is denominated in lamports. Preserve all nine
+  // decimals and never show the raw integer next to a SOL symbol.
+  const fee = simulation.fee;
+  const solanaFee = fee?.asset === 'SOL';
+  const feeText = solanaFee
+    ? typeof fee.amount === 'string' && /^\d{1,20}$/.test(fee.amount) && BigInt(fee.amount) <= 0xffffffffffffffffn
+      ? signedAmount(BigInt(fee.amount).toString(), 9).slice(1) + ' SOL'
+      : 'Unavailable'
+    : fee
+      ? String(fee.amount) + ' ' + String(fee.asset)
+      : '';
   const findings: any[] = report.findings || [];
   const allRows = decodedRows(findings);
   const action = allRows.find(r => r.key === 'Action');
@@ -195,8 +212,8 @@ export default function ClearSignReportCard({ report, error }: { report?: any; e
 
       {simulation.fee && (
         <Box marginTop="12px">
-          <KvRow label="Estimated fee" last>
-            {simulation.fee.amount} {simulation.fee.asset}
+          <KvRow label={makerPaysFee && solanaFee ? 'Maker network fee' : 'Estimated fee'} last>
+            {feeText}
           </KvRow>
         </Box>
       )}

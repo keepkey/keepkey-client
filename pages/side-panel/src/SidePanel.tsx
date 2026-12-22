@@ -1,4 +1,7 @@
+import { RequestIssue } from './approval/RequestIssue';
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
+import { flushSync } from 'react-dom';
+import { watchPanelWallet, type PanelConnection } from './panelWallet';
 import {
   useDisclosure,
   Flex,
@@ -20,25 +23,30 @@ import {
   DrawerBody,
   useToast,
 } from '@chakra-ui/react';
-import { ArrowUpIcon, ArrowDownIcon, ChevronLeftIcon, RepeatIcon } from '@chakra-ui/icons';
-import { withErrorBoundary, withSuspense, groupAllocationByAsset, pickPendingEvent } from '@extension/shared';
-import { approvalStorage, requestStorage } from '@extension/storage';
+import { ArrowUpIcon, ArrowDownIcon, ChevronLeftIcon, CloseIcon, RepeatIcon, WarningIcon } from '@chakra-ui/icons';
+import { withErrorBoundary, withSuspense, pickPendingEvent } from '@extension/shared';
+import { archiveRequest } from './approval/archiveRequest';
+import { requestStorage } from '@extension/storage';
 
 import Connect from './components/Connect';
 import Loading from './components/Loading';
 import Balances from './components/Balances';
+import { usePortfolio } from './components/usePortfolio';
 import { SpinningDevice } from './components/SpinningDevice';
 import History from './components/History';
 import Settings from './components/Settings';
 import { Transfer } from './components/Transfer';
 import { Receive } from './components/Receive';
+import {
+  matchesSelection,
+  selectionKey,
+  type AssetSelection,
+  type PanelContextMessage,
+} from './components/addressDisplay';
 import Swap from './swap/Swap';
 import AssetDetail from './components/AssetDetail';
 import NetworkAccountHeader from './components/NetworkAccountHeader';
-import RollingBalance from './components/v2/RollingBalance';
-import AllocationBar, { type AllocationSegment } from './components/v2/AllocationBar';
-import { colorForSymbol } from './styles/assetColor';
-import { getNetworkName } from './components/header/headerConstants';
+import PortfolioChart, { usePortfolioView } from './components/v2/PortfolioChart';
 import Transaction from './approval/Transaction';
 
 // Events older than this are dropped on load — an abandoned-tab pending
@@ -75,18 +83,74 @@ const useDrawerFocus = (isOpen: boolean) => {
 };
 
 const SidePanel = () => {
-  const [balances, setBalances] = useState<any[]>([]);
-  const [totalUsdBalance, setTotalUsdBalance] = useState<number>(0);
-  const [keepkeyState, setKeepkeyState] = useState<number | null>(null);
-  const [deviceLocked, setDeviceLocked] = useState(false);
+  const [connection, setConnection] = useState<PanelConnection | null>({
+    keepkeyState: null,
+    deviceLocked: false,
+    devicePresent: false,
+  });
+  const [addressMismatch, setAddressMismatch] = useState(false);
+  useLayoutEffect(
+    () =>
+      watchPanelWallet((next, mismatch) => {
+        // Drop the entire wallet tree (including portal drawers and QR codes)
+        // before another state=5 can arrive in the same React batch. The
+        // worker owns the refresh. Wait for its status before reading again.
+        if (next === null) {
+          flushSync(() => {
+            if (mismatch) setAddressMismatch(true);
+            setConnection(null);
+          });
+        } else setConnection(next);
+      }),
+    [],
+  );
+
+  const caution = addressMismatch ? (
+    <Flex role="alert" align="center" gap={2} py={2} px={3} bg="kk.surface" color="kk.warn" borderRadius="md">
+      <WarningIcon />
+      <Text fontSize="sm" flex={1}>
+        <strong>Address mismatch.</strong> Do not use the previous address. Check your wallet and compare a fresh
+        address on KeepKey.
+      </Text>
+      <IconButton
+        aria-label="Dismiss address warning"
+        size="sm"
+        variant="ghost"
+        icon={<CloseIcon />}
+        onClick={() => setAddressMismatch(false)}
+      />
+    </Flex>
+  ) : null;
+  if (connection === null) {
+    return (
+      <Flex direction="column" align="center" justify="center" h="100vh" gap={3} role="status">
+        {caution}
+        <Spinner color="kk.accent" />
+        <Text>Updating wallet…</Text>
+      </Flex>
+    );
+  }
+  return <WalletPanel {...connection} caution={caution} />;
+};
+
+const WalletPanel = ({
+  keepkeyState,
+  deviceLocked,
+  devicePresent,
+  caution,
+}: PanelConnection & { caution: React.ReactNode }) => {
+  const wallet = usePortfolio(keepkeyState === 5);
+  const view = usePortfolioView();
+  // A row preview is local and never changes the wallet or the dApp provider.
+  const [previewNetwork, setPreviewNetwork] = useState<string>();
+  const { balances, loading: balancesInitialLoading, portfolio } = wallet;
   const [transactionContext, setTransactionContext] = useState<any>(null);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [selectedAsset, setSelectedAsset] = useState<any>(null);
-  // CAIP to preselect as the swap "from" when launched from an asset page;
-  // undefined when opened via the generic home Swap button.
-  const [swapFromCaip, setSwapFromCaip] = useState<string | undefined>(undefined);
-  const [balancesInitialLoading, setBalancesInitialLoading] = useState(true);
+  const [selectedAsset, setSelectedAsset] = useState<AssetSelection | null>(null);
+  const selectionRequest = useRef(0);
+  // Preserve the source asset and account when opening Swap from asset detail.
+  const [swapFrom, setSwapFrom] = useState<AssetSelection | null>(null);
   const [pendingEvent, setPendingEvent] = useState<any | null>(null);
   // "Add blockchain" picker takeover — lifted out of <Balances> so the home
   // button and dashboard-hiding logic can see it. Keeping it inside Balances
@@ -146,70 +210,51 @@ const SidePanel = () => {
     return () => observer.disconnect();
   }, [headerEl]);
 
-  // Fetch total balance
-  const fetchTotalBalance = useCallback(() => {
-    chrome.runtime.sendMessage({ type: 'GET_APP_BALANCES' }, response => {
-      if (response && response.balances) {
-        setBalances(response.balances);
-        const total = response.balances.reduce((sum: number, b: any) => sum + parseFloat(b.valueUsd || '0'), 0);
-        setTotalUsdBalance(total);
-      }
-      setBalancesInitialLoading(false);
-    });
-  }, []);
-
-  useEffect(() => {
-    if (keepkeyState === 5) {
-      setBalancesInitialLoading(true);
-      fetchTotalBalance();
+  // The worker commits the asset before resolving a provider. Only a
+  // committed selection can be opened, even for read-only actions.
+  const selectAsset = async (asset: AssetSelection, action: 'detail' | 'receive' | 'send') => {
+    if (!asset) return;
+    const request = ++selectionRequest.current;
+    setPreviewNetwork(undefined);
+    setSelectedAsset(null);
+    let reply;
+    try {
+      reply = await chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset, forReceive: action === 'receive' });
+    } catch {
+      // The worker may have restarted before storing the selection.
     }
-  }, [keepkeyState, fetchTotalBalance]);
-
-  // Allocation bar segments (KEEPKEY_STYLE.md §0). Chain brand colours are
-  // enriched onto the balance rows by the background where known; fall back to
-  // the shared deterministic palette so a segment is never colourless.
-  // Balances carry one row per pubkey, so a caip repeats (BTC script types,
-  // extra accounts); sum per caip or the bar gets duplicate keys and the legend
-  // splits one asset in two.
-  // Grouped by ASSET (ETH on Ethereum + Base = one ETH segment), coloured from
-  // each asset's official logo; the legend shows the per-network breakdown.
-  const allocationSegments: AllocationSegment[] = React.useMemo(
-    () =>
-      groupAllocationByAsset(balances, colorForSymbol).map(a => ({
-        ...a,
-        parts: a.parts.map(p => ({ label: getNetworkName(p.networkId) || p.networkId, value: p.value })),
-      })),
-    [balances],
-  );
-
-  // Segments grow from scaleX(0); flipping this a frame after the balances land
-  // is what gives the transition somewhere to travel from.
-  const [allocationGrown, setAllocationGrown] = useState(false);
-  useEffect(() => {
-    if (balancesInitialLoading || allocationSegments.length === 0) {
-      setAllocationGrown(false);
+    if (request !== selectionRequest.current) return;
+    const committed = reply?.error ? reply.assetContext : reply;
+    const ready = matchesSelection(asset, committed);
+    if (!ready || reply?.error) {
+      toast({
+        title: "Couldn't switch network",
+        description: reply?.error,
+        status: ready && action !== 'send' ? 'warning' : 'error',
+        isClosable: true,
+      });
+    }
+    if (!ready) {
+      onAssetDetailClose();
+      onSendClose();
+      onReceiveClose();
       return;
     }
-    const id = window.setTimeout(() => setAllocationGrown(true), 80);
-    return () => window.clearTimeout(id);
-  }, [balancesInitialLoading, allocationSegments.length]);
-
-  // Handle asset selection from Balances list
-  const handleAssetSelect = (asset: any) => {
-    setSelectedAsset(asset);
-    chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset }, response => {
-      // Surface a failed switch (e.g. the EVM signing network couldn't be
-      // resolved, so Send is refused). Viewing and Receive don't depend on
-      // it, so still open the detail page.
-      if (response?.error) {
-        toast({ title: "Couldn't switch network", description: response.error, status: 'warning', isClosable: true });
-      }
+    setSelectedAsset(committed);
+    if (action === 'receive') onReceiveOpen();
+    if (action === 'send' && !reply?.error) onSendOpen();
+    if (action === 'detail' && !isReceiveOpen) {
+      if (isSendOpen) onSendClose();
       onAssetDetailOpen();
-    });
+    }
+  };
+  const handleAssetSelect = (asset: AssetSelection) => {
+    void selectAsset(asset, 'detail');
   };
 
   // Handle closing asset detail — clear context so header returns to branding
   const handleAssetDetailClose = () => {
+    selectionRequest.current++;
     onAssetDetailClose();
     setSelectedAsset(null);
     chrome.runtime.sendMessage({ type: 'CLEAR_ASSET_CONTEXT' });
@@ -218,6 +263,8 @@ const SidePanel = () => {
   // Shield-badge "home" action — collapse any open drawers and clear context
   // so the user lands back on the Balances view.
   const handleGoHome = () => {
+    selectionRequest.current++;
+    setPreviewNetwork(undefined);
     if (isAssetDetailOpen) handleAssetDetailClose();
     if (isSendOpen) onSendClose();
     if (isReceiveOpen) onReceiveClose();
@@ -227,40 +274,25 @@ const SidePanel = () => {
     setSelectedAsset(null);
   };
 
-  // Prefer native chain rows over ERC-20 / SPL tokens when picking a
-  // default for global Send / Receive. Picking the highest-USD raw row
-  // meant a stablecoin or token could hijack the default action — a
-  // behavior change from the asset-centric UX and a surprise for users
-  // who expect "Send" to mean "send from my main chain wallet".
-  const pickDefaultAsset = () => {
-    if (balances.length === 0) return null;
-    const byUsd = (a: any, b: any) => parseFloat(b.valueUsd || '0') - parseFloat(a.valueUsd || '0');
-    const natives = balances.filter((b: any) => b.isNative).sort(byUsd);
-    if (natives.length > 0) return natives[0];
-    return [...balances].sort(byUsd)[0];
-  };
-
   // Handle global send action
   const handleGlobalSend = () => {
-    const defaultToken = pickDefaultAsset();
-    if (defaultToken) {
-      chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset: defaultToken }, response => {
-        if (response?.error) {
-          toast({ title: "Couldn't switch network", description: response.error, status: 'error', isClosable: true });
-          return;
-        }
-        onSendOpen();
-      });
-    }
+    void selectAsset(portfolio.sendAsset, 'send');
   };
 
-  // Handle global receive action
+  // Receive is available for enabled native assets even when there are no
+  // holdings. Never reopen the previous wallet address after a failed switch.
   const handleGlobalReceive = () => {
-    const defaultToken = pickDefaultAsset();
-    if (defaultToken) {
-      chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset: defaultToken }, () => {
-        onReceiveOpen();
-      });
+    void selectAsset(portfolio.receiveAssets[0], 'receive');
+  };
+
+  // A global action has no parent asset page. Drop its display context
+  // when returning Home without switching the dApp provider.
+  const closeAction = (close: () => void) => {
+    selectionRequest.current++;
+    close();
+    if (!isAssetDetailOpen) {
+      setSelectedAsset(null);
+      setPreviewNetwork(undefined);
     }
   };
 
@@ -270,11 +302,17 @@ const SidePanel = () => {
   };
 
   const handleAssetReceive = () => {
+    // Solana is loaded separately from the account batch. Re-resolve the
+    // selection on this click, even if Detail opened before prefetch finished.
+    if (selectedAsset?.networkId.startsWith('solana:')) {
+      void selectAsset(selectedAsset, 'receive');
+      return;
+    }
     onReceiveOpen();
   };
 
   const handleAssetSwap = () => {
-    setSwapFromCaip(selectedAsset?.caip);
+    setSwapFrom(selectedAsset);
     handleAssetDetailClose();
     onSwapOpen();
   };
@@ -282,11 +320,15 @@ const SidePanel = () => {
   const refreshBalances = async () => {
     try {
       setIsRefreshing(true);
-      const message = keepkeyState === 5 ? { type: 'REFRESH_ALL_BALANCES' } : { type: 'ON_START', foreground: true };
-      const response = await chrome.runtime.sendMessage(message);
-      if (response?.error) toast({ title: response.error, status: 'error', isClosable: true });
-    } catch (e) {
-      console.error(e);
+      if (keepkeyState === 5) {
+        await wallet.refresh();
+        return;
+      }
+      const response = await chrome.runtime.sendMessage({ type: 'ON_START', foreground: true });
+      if (response?.error)
+        toast({ title: 'Couldn’t load balances', description: response.error, status: 'error', isClosable: true });
+    } catch {
+      toast({ title: 'Couldn’t load balances', status: 'error', isClosable: true });
     } finally {
       setIsRefreshing(false);
     }
@@ -305,10 +347,7 @@ const SidePanel = () => {
       const pick = pickPendingEvent(events as any[], Date.now(), MAX_EVENT_AGE_MS);
       for (const ev of pick.expired) void requestStorage.removeEventById(ev.id);
       for (const ev of pick.superseded) {
-        void (async () => {
-          await requestStorage.removeEventById(ev.id);
-          if (ev.txid || ev.txHash) await approvalStorage.addEvent({ ...ev, status: 'approval' } as any);
-        })().catch(e => console.warn('SidePanel: could not archive finished event', e));
+        void archiveRequest(ev.id).catch(e => console.warn('SidePanel: could not archive finished event', e));
       }
       setPendingEvent(pick.show ?? null);
     } catch (e) {
@@ -327,13 +366,10 @@ const SidePanel = () => {
     };
   }, [fetchPendingEvent]);
 
-  // Listen for state changes and external asset context updates (e.g. dApp wallet_addEthereumChain)
+  // Listen for external asset context updates (e.g. dApp wallet_addEthereumChain)
   useEffect(() => {
-    const messageListener = (message: any) => {
-      if (message.type === 'KEEPKEY_STATE_CHANGED' && message.state !== undefined) {
-        setKeepkeyState(message.state);
-        if (message.connection) setDeviceLocked(!!message.connection.deviceLocked);
-      }
+    const messageListener = (message: PanelContextMessage, sender: chrome.runtime.MessageSender) => {
+      if (sender.id !== chrome.runtime.id || sender.tab) return;
       if (message.type === 'TRANSACTION_CONTEXT_UPDATED' && message.id) {
         setTransactionContext(message.id);
       }
@@ -366,20 +402,13 @@ const SidePanel = () => {
       if (message.type === 'ASSET_CONTEXT_CLEARED') {
         setSelectedAsset(null);
       }
-      // Background pushes this after cachedBalances is refreshed. Without it,
-      // cold-start shows a pre-Solana snapshot because the panel only fetches
-      // once on state=5 and never re-queries when the background later lands
-      // Solana + SPL tokens after the initial fetch.
-      if (message.type === 'BALANCES_UPDATED') {
-        fetchTotalBalance();
-      }
     };
 
     chrome.runtime.onMessage.addListener(messageListener);
     return () => {
       chrome.runtime.onMessage.removeListener(messageListener);
     };
-  }, [fetchTotalBalance]);
+  }, []);
 
   const renderContent = () => {
     if (transactionContext) {
@@ -427,6 +456,10 @@ const SidePanel = () => {
       case 5:
         return (
           <Balances
+            onPreview={view.mode === 'device' ? setPreviewNetwork : undefined}
+            wallet={wallet}
+            onRefresh={refreshBalances}
+            refreshing={isRefreshing}
             onSelectAsset={handleAssetSelect}
             showAddBlockchain={showAddBlockchain}
             setShowAddBlockchain={setShowAddBlockchain}
@@ -470,6 +503,7 @@ const SidePanel = () => {
   if (pendingEvent) {
     return (
       <Flex direction="column" width="100%" height="100vh" bg="kk.bg" overflowY="auto" p={4}>
+        {caution}
         {/* Each approval owns transient UI state (device prompt, error, txid page).
             Force a fresh instance when the queue advances so a completed send's
             txid screen cannot cover the next request (for example Uniswap's
@@ -500,9 +534,15 @@ const SidePanel = () => {
         pb={2}
         flexShrink={0}
         overflow="visible">
+        {caution}
         <NetworkAccountHeader
+          // Receive has its own account and script choices. A second
+          // selector here could show a different account from the QR.
+          showSelection={!isReceiveOpen && (isSendOpen || isAssetDetailOpen)}
+          excludedNetworks={portfolio.excluded}
           keepkeyState={keepkeyState}
           deviceLocked={deviceLocked}
+          devicePresent={devicePresent}
           isRefreshing={isRefreshing}
           onSettingsOpen={onSettingsOpen}
           onHome={handleGoHome}
@@ -516,25 +556,27 @@ const SidePanel = () => {
           balance rows and dashboard buttons behind the overlay. (Spread
           because React 18's types don't declare `inert` yet.) */}
       <Flex direction="column" flex={1} overflowY="auto" px={4} pb={4} {...{ inert: anyDrawerOpen ? '' : undefined }}>
-        {/* Total Balance & Quick Actions - Only when paired and on home screen, after initial load */}
-        {keepkeyState === 5 && !transactionContext && !balancesInitialLoading && !showAddBlockchain && (
-          // v2 dashboard hero (KEEPKEY_STYLE.md §0): left-aligned editorial
-          // block — micro label, rolling mono numeral, 3px allocation bar. The
-          // donut is retired; a bar reads allocation at 400px and costs 3px of
-          // height instead of 160.
+        {/* Render enabled accounts as soon as the catalog is ready, while
+            balances load independently. Receive does not require a price. */}
+        {keepkeyState === 5 && !transactionContext && !showAddBlockchain && (
           <Box mb={3}>
-            <Text className="kk-eyebrow">Total balance</Text>
-            <RollingBalance value={totalUsdBalance} size={40} />
-            <AllocationBar segments={allocationSegments} grown={allocationGrown} />
+            <PortfolioChart
+              view={view}
+              followCursor={!anyDrawerOpen && !isSettingsOpen}
+              networkId={previewNetwork ?? selectedAsset?.networkId}
+              balances={balances}
+              total={wallet.balanceError && portfolio.total === 0 ? null : portfolio.total}
+              loading={balancesInitialLoading}
+            />
 
-            <Box display="grid" gridTemplateColumns="repeat(3,1fr)" gap="8px" mt="24px">
+            <Box display="grid" gridTemplateColumns="repeat(3,1fr)" gap="8px" mt="16px">
               <Button
                 leftIcon={<ArrowUpIcon />}
                 variant="solid"
                 height="44px"
                 fontSize="12px"
                 onClick={handleGlobalSend}
-                isDisabled={balances.length === 0}>
+                isDisabled={!portfolio.sendAsset}>
                 Send
               </Button>
               <Button
@@ -543,7 +585,7 @@ const SidePanel = () => {
                 height="44px"
                 fontSize="12px"
                 onClick={() => {
-                  setSwapFromCaip(undefined);
+                  setSwapFrom(null);
                   onSwapOpen();
                 }}>
                 Swap
@@ -554,7 +596,7 @@ const SidePanel = () => {
                 height="44px"
                 fontSize="12px"
                 onClick={handleGlobalReceive}
-                isDisabled={balances.length === 0}>
+                isDisabled={!portfolio.receiveAssets.length}>
                 Receive
               </Button>
             </Box>
@@ -606,6 +648,8 @@ const SidePanel = () => {
             <Box pt={10} px={4} pb={4} h="full">
               {selectedAsset && (
                 <AssetDetail
+                  deviceView={view.mode === 'device'}
+                  followCursor={isAssetDetailOpen && !isSendOpen && !isReceiveOpen && !isSwapOpen && !isSettingsOpen}
                   asset={selectedAsset}
                   balances={balances}
                   onSend={handleAssetSend}
@@ -638,7 +682,7 @@ const SidePanel = () => {
       <Drawer
         isOpen={isSendOpen}
         placement="bottom"
-        onClose={onSendClose}
+        onClose={() => closeAction(onSendClose)}
         size="full"
         trapFocus={false}
         blockScrollOnMount={false}
@@ -657,7 +701,7 @@ const SidePanel = () => {
                 icon={<ChevronLeftIcon boxSize={6} />}
                 variant="ghost"
                 size="sm"
-                onClick={onSendClose}
+                onClick={() => closeAction(onSendClose)}
                 mr={2}
               />
               <Text fontWeight="semibold" fontSize="lg">
@@ -666,7 +710,7 @@ const SidePanel = () => {
             </Flex>
           </DrawerHeader>
           <DrawerBody>
-            <Transfer />
+            {selectedAsset && <Transfer key={selectionKey(selectedAsset)} expectedAsset={selectedAsset} />}
           </DrawerBody>
         </DrawerContent>
       </Drawer>
@@ -675,7 +719,7 @@ const SidePanel = () => {
       <Drawer
         isOpen={isReceiveOpen}
         placement="bottom"
-        onClose={onReceiveClose}
+        onClose={() => closeAction(onReceiveClose)}
         size="full"
         trapFocus={false}
         blockScrollOnMount={false}
@@ -693,14 +737,19 @@ const SidePanel = () => {
               icon={<ChevronLeftIcon boxSize={5} />}
               variant="ghost"
               size="sm"
-              onClick={onReceiveClose}
+              onClick={() => closeAction(onReceiveClose)}
               position="absolute"
               top={2}
               left={2}
               zIndex={2}
             />
             <Box pt={10} h="full">
-              <Receive onClose={onReceiveClose} balances={balances} />
+              <Receive
+                expectedAsset={selectedAsset}
+                onClose={() => closeAction(onReceiveClose)}
+                balances={portfolio.receiveAssets}
+                devicePresent={devicePresent}
+              />
             </Box>
           </DrawerBody>
         </DrawerContent>
@@ -724,7 +773,12 @@ const SidePanel = () => {
           h={`calc(100vh - ${HEADER_HEIGHT})`}
           mt={HEADER_HEIGHT}>
           <DrawerBody p={0}>
-            <Swap onClose={onSwapClose} initialFromCaip={swapFromCaip} />
+            <Swap
+              onClose={onSwapClose}
+              initialFrom={swapFrom}
+              balances={balances}
+              balancesLoading={balancesInitialLoading}
+            />
           </DrawerBody>
         </DrawerContent>
       </Drawer>
@@ -732,4 +786,9 @@ const SidePanel = () => {
   );
 };
 
-export default withErrorBoundary(withSuspense(SidePanel, <div>Loading...</div>), <div>Error Occurred</div>);
+export default withErrorBoundary(
+  withSuspense(SidePanel, <div>Loading...</div>),
+  <Flex minH="100vh" p={4} bg="kk.bg">
+    <RequestIssue context="panel" error={null} onClose={() => window.location.reload()} />
+  </Flex>,
+);

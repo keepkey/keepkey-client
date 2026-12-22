@@ -1,315 +1,114 @@
-import { Box, Button, Flex, Text, Badge, Spinner, VStack, useToast, IconButton, Image } from '@chakra-ui/react';
+import { Box, Button, Flex, Text, Spinner, VStack, useToast, IconButton, Image } from '@chakra-ui/react';
 import { CopyIcon, CheckIcon, ChevronDownIcon } from '@chakra-ui/icons';
 import React, { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
+import { loadReceiveQr } from './receiveQr';
 import BottomSheet from './v2/BottomSheet';
 import { getChainDisplayName } from './chainDisplay';
 import { AssetIcon } from './AssetIcon';
+import {
+  addressForRow,
+  deriveReceiveAddress,
+  matchesSelection,
+  receiveRow,
+  selectionKey,
+  type AssetSelection,
+  type PanelContextMessage,
+} from './addressDisplay';
+import type { ChainAsset } from './portfolio';
+import { ShowAddress } from './ShowAddress';
+
+type ReceiveAsset = ChainAsset & { contractAddress?: string };
 
 interface ReceiveProps {
   onClose: () => void;
-  balances?: any[];
+  balances?: ReceiveAsset[];
+  devicePresent: boolean;
+  expectedAsset: AssetSelection | null;
 }
 
-export function Receive({ onClose, balances = [] }: ReceiveProps) {
-  const [walletType, setWalletType] = useState('');
-  const [selectedAddress, setSelectedAddress] = useState('');
-  const [pubkeys, setPubkeys] = useState<any[]>([]);
+// A selection change disposes every callback belonging to the previous
+// asset, including token reads and address derivations that are still running.
+export function Receive(props: ReceiveProps) {
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const listener = (message: PanelContextMessage, sender: chrome.runtime.MessageSender) => {
+      if (sender.id !== chrome.runtime.id || sender.tab) return;
+      if (message?.type === 'ASSET_CONTEXT_UPDATED' || message?.type === 'ASSET_CONTEXT_CLEARED') {
+        setRevision(previous => previous + 1);
+      }
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    return () => chrome.runtime.onMessage.removeListener(listener);
+  }, []);
+  const key = revision + selectionKey(props.expectedAsset);
+  return <ReceiveContent key={key} {...props} />;
+}
+
+function ReceiveContent({ balances = [], devicePresent, expectedAsset }: ReceiveProps) {
   const [isAssetSheetOpen, setIsAssetSheetOpen] = useState(false);
   const [assetContext, setAssetContext] = useState<any>(null);
   const [pubkeyContext, setPubkeyContext] = useState<any>(null);
   const [loading, setLoading] = useState(true);
-  const [hasCopied, setHasCopied] = useState(false);
-  const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string | null>(null);
-  // UTXO pubkeys carry an xpub in `.pubkey` and an empty `.address`. We
-  // derive a real receive address per account and key them by `note`
-  // (which is unique per path config) so the dropdown can render real
-  // addresses and the switch handler can look up by pubkey identity
-  // instead of address string.
+  const [copied, setCopied] = useState('');
+  const [mismatched, setMismatched] = useState<Set<string>>(() => new Set());
   const [addressByNote, setAddressByNote] = useState<Record<string, string>>({});
   const toast = useToast();
+  const pubkeys: any[] = assetContext?.pubkeys ?? [];
+  const addressForPubkey = (row: any) => addressForRow(assetContext?.networkId, row, addressByNote[row?.note]);
+  const selectedAddress = addressForPubkey(pubkeyContext);
+  const unsafe = mismatched.has(selectedAddress);
 
-  const isUtxoNetwork = (networkId?: string) => !!networkId?.startsWith('bip122:');
-
-  const addressForPubkey = (pk: any): string => {
-    if (!pk) return '';
-    if (pk.note && addressByNote[pk.note]) return addressByNote[pk.note];
-    return pk.address || pk.master || '';
-  };
-
-  // Fetch asset context, pubkeys, and current pubkey context from the backend (extension)
   useEffect(() => {
-    const fetchAssetContextAndPubkeys = () => {
-      setLoading(true);
-
-      // Fetch asset context and pubkeys
-      chrome.runtime.sendMessage({ type: 'GET_ASSET_CONTEXT' }, response => {
-        if (chrome.runtime.lastError) {
-          console.error('Error fetching asset context:', chrome.runtime.lastError.message);
-          setLoading(false);
-          return;
-        }
-        const ctxAsset = response?.assets;
-        if (ctxAsset) {
-          setAssetContext(ctxAsset);
-          setPubkeys(ctxAsset.pubkeys || []);
-        }
-        setLoading(false);
-
-        // UTXO chains have no plain .address on the pubkey (the batch
-        // endpoint returns { pubkey: xpub, address: '' }). Derive a real
-        // receive address per account so the dropdown can show actual
-        // addresses and the switch handler has something to look up.
-        if (isUtxoNetwork(ctxAsset?.networkId) && ctxAsset?.networkId) {
-          const allPks = (ctxAsset.pubkeys || []) as any[];
-          allPks.forEach(pk => {
-            if (!pk?.note) return;
-            chrome.runtime.sendMessage(
-              {
-                type: 'GET_UTXO_ADDRESS',
-                networkId: ctxAsset.networkId,
-                // Raw pubkeys use snake_case `script_type` (matches the
-                // path config in chainConfig.ts and the SDK request shape
-                // in wallet.ts). Reading `scriptType` here was always
-                // undefined → derivation defaulted to p2pkh, so segwit
-                // and native-segwit accounts were rendered as legacy
-                // addresses.
-                scriptType: pk.script_type,
-                note: pk.note,
-              },
-              utxoResp => {
-                if (!utxoResp?.address) return;
-                setAddressByNote(prev => ({ ...prev, [pk.note]: utxoResp.address }));
-                // Don't set selectedAddress here — a separate effect
-                // picks the address that matches the current pubkey
-                // context (header selection), so we avoid pinning to
-                // ctxAsset.pubkeys[0] which is the first configured
-                // path, not the user's chosen account.
-              },
-            );
-          });
-        }
-      });
-
-      // Non-UTXO: pick the scoped pubkey's address directly
-      chrome.runtime.sendMessage({ type: 'GET_PUBKEY_CONTEXT' }, response => {
-        if (chrome.runtime.lastError) {
-          console.error('Error fetching pubkey context:', chrome.runtime.lastError.message);
-          return;
-        }
-        const pc = response?.pubkeyContext;
-        if (pc) {
-          setPubkeyContext(pc);
-          // .address is the populated field for account-based chains.
-          // .master was the legacy xpub field; .pubkey is the new field
-          // name (UTXO). We intentionally skip UTXO values here — the
-          // utxoGetAddress branch above handles those.
-          const isUtxo = pc.type === 'xpub' || pc.type === 'zpub' || !pc.address;
-          if (!isUtxo && pc.address) {
-            setSelectedAddress(pc.address);
+    let current = true;
+    const load = async () => {
+      try {
+        const [ctx, account] = await Promise.all([
+          chrome.runtime.sendMessage({ type: 'GET_ASSET_CONTEXT' }),
+          chrome.runtime.sendMessage({ type: 'GET_PUBKEY_CONTEXT' }),
+        ]);
+        if (!current || !expectedAsset || !matchesSelection(expectedAsset, ctx?.assets)) return;
+        const asset = ctx.assets;
+        setAssetContext(asset);
+        const selected = receiveRow(asset, account?.pubkeyContext);
+        if (!selected) return;
+        setPubkeyContext(selected);
+        if (asset.networkId.startsWith('bip122:')) {
+          // Several BTC accounts use the same script type. Resolve by note
+          // and only display the selected row's address as results arrive.
+          for (const row of asset.pubkeys ?? []) {
+            if (!row.note) continue;
+            void deriveReceiveAddress(asset.networkId, row).then(address => {
+              if (current && address) setAddressByNote(prev => ({ ...prev, [row.note]: address }));
+            });
           }
         }
-      });
-    };
-
-    fetchAssetContextAndPubkeys();
-  }, []);
-
-  // Generate QR code with logo overlay
-  useEffect(() => {
-    if (selectedAddress && assetContext?.icon) {
-      generateQrCodeWithLogo(selectedAddress, assetContext.icon);
-    } else if (selectedAddress) {
-      generateQrCode(selectedAddress);
-    }
-  }, [selectedAddress, assetContext?.icon]);
-
-  // Pick the UTXO receive address that matches the current pubkey context
-  // (header account selection). Without this, the page would default to
-  // the first configured path on the network — e.g. legacy BTC even when
-  // the header has Native Segwit selected — because SET_ASSET_CONTEXT
-  // replaces ctxAsset.pubkeys with all network pubkeys and the first one
-  // is whichever happens to be earliest in chainConfig.
-  useEffect(() => {
-    if (!isUtxoNetwork(assetContext?.networkId)) return;
-    const preferredNote = pubkeyContext?.note ?? pubkeys[0]?.note;
-    if (!preferredNote) return;
-    const addr = addressByNote[preferredNote];
-    if (addr && addr !== selectedAddress) setSelectedAddress(addr);
-    // Intentionally omit `selectedAddress` from deps — including it would
-    // re-fire on every set and cause redundant work; we only want to
-    // react to changes in the inputs that determine the address.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pubkeyContext, addressByNote, assetContext?.networkId, pubkeys]);
-
-  // Listen for pubkey context updates from other components (like header)
-  useEffect(() => {
-    const messageListener = (message: any) => {
-      if (message.type === 'PUBKEY_CONTEXT_UPDATED' && message.pubkeyContext) {
-        setPubkeyContext(message.pubkeyContext);
-        // For UTXO chains, the address resolver effect picks the right
-        // entry from addressByNote. Setting it directly here would
-        // briefly stomp the QR with an empty string (UTXO pubkeys have
-        // no .address) before the effect runs.
-        const pc = message.pubkeyContext;
-        const isUtxo = pc.type === 'xpub' || pc.type === 'zpub' || !pc.address;
-        if (!isUtxo) setSelectedAddress(pc.address || pc.master);
+      } catch {
+        if (current) setAssetContext(null);
+      } finally {
+        if (current) setLoading(false);
       }
     };
+    void load();
+    return () => {
+      current = false;
+    };
+  }, [expectedAsset]);
 
-    chrome.runtime.onMessage.addListener(messageListener);
-    return () => chrome.runtime.onMessage.removeListener(messageListener);
-  }, []);
-
-  const handleAccountSelect = (pubkey: any, index: number) => {
-    if (!pubkey) return;
-    chrome.runtime.sendMessage({ type: 'SET_PUBKEY_CONTEXT', pubkey }, response => {
-      if (response?.success) {
-        setPubkeyContext(response.pubkeyContext);
-        const resolved = addressForPubkey(pubkey);
-        if (resolved) {
-          setSelectedAddress(resolved);
-        } else if (isUtxoNetwork(assetContext?.networkId) && assetContext?.networkId && pubkey.note) {
-          // Address wasn't pre-derived (e.g. batch derive still in flight) —
-          // fetch it on demand. Cache so a later render picks it up too.
-          chrome.runtime.sendMessage(
-            {
-              type: 'GET_UTXO_ADDRESS',
-              networkId: assetContext.networkId,
-              scriptType: pubkey.script_type,
-              note: pubkey.note,
-            },
-            utxoResp => {
-              if (utxoResp?.address) {
-                setAddressByNote(prev => ({ ...prev, [pubkey.note]: utxoResp.address }));
-                setSelectedAddress(utxoResp.address);
-              }
-            },
-          );
-        }
-        toast({
-          title: 'Account switched',
-          description: `Now using ${getAddressType(pubkey, index)}`,
-          status: 'success',
-          duration: 2000,
-          isClosable: true,
-        });
-      } else if (response?.error) {
-        console.error('Error setting pubkey context:', response.error);
-        toast({
-          title: 'Error switching account',
-          description: response.error,
-          status: 'error',
-          duration: 3000,
-          isClosable: true,
-        });
-      }
-    });
+  const handleAccountSelect = (pubkey: any) => {
+    if (!pubkeys.includes(pubkey)) return;
+    setCopied('');
+    setPubkeyContext(pubkey);
   };
 
-  // Copy to clipboard function
-  const copyToClipboard = () => {
-    if (selectedAddress) {
-      navigator.clipboard.writeText(selectedAddress).then(() => {
-        setHasCopied(true);
-        toast({
-          title: 'Address copied!',
-          status: 'success',
-          duration: 2000,
-          isClosable: true,
-        });
-        setTimeout(() => setHasCopied(false), 2000);
-      });
-    }
-  };
-
-  // Generate QR code without logo
-  const generateQrCode = (text: string) => {
-    QRCode.toDataURL(
-      text,
-      {
-        width: 200,
-        margin: 2,
-        color: {
-          dark: '#000000',
-          light: '#ffffff',
-        },
-      },
-      (err, url) => {
-        if (err) {
-          console.error('Error generating QR code:', err);
-          return;
-        }
-        setQrCodeDataUrl(url);
-      },
-    );
-  };
-
-  // Generate QR code with logo in center
-  const generateQrCodeWithLogo = async (text: string, logoUrl: string) => {
+  const copyToClipboard = async () => {
+    if (!selectedAddress || unsafe) return;
     try {
-      // First generate the QR code
-      const qrDataUrl = await QRCode.toDataURL(text, {
-        width: 200,
-        margin: 2,
-        errorCorrectionLevel: 'H', // High error correction to allow logo overlay
-        color: {
-          dark: '#000000',
-          light: '#ffffff',
-        },
-      });
-
-      // Create canvas to overlay logo
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        setQrCodeDataUrl(qrDataUrl);
-        return;
-      }
-
-      const qrImage = new window.Image();
-      qrImage.onload = () => {
-        canvas.width = qrImage.width;
-        canvas.height = qrImage.height;
-
-        // Draw QR code
-        ctx.drawImage(qrImage, 0, 0);
-
-        // Load and draw logo
-        const logo = new window.Image();
-        logo.crossOrigin = 'anonymous';
-        logo.onload = () => {
-          const logoSize = qrImage.width * 0.25; // Logo is 25% of QR code
-          const logoX = (qrImage.width - logoSize) / 2;
-          const logoY = (qrImage.height - logoSize) / 2;
-
-          // Draw white background circle for logo
-          ctx.beginPath();
-          ctx.arc(qrImage.width / 2, qrImage.height / 2, logoSize / 2 + 4, 0, Math.PI * 2);
-          ctx.fillStyle = '#ffffff';
-          ctx.fill();
-
-          // Draw logo
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(qrImage.width / 2, qrImage.height / 2, logoSize / 2, 0, Math.PI * 2);
-          ctx.closePath();
-          ctx.clip();
-          ctx.drawImage(logo, logoX, logoY, logoSize, logoSize);
-          ctx.restore();
-
-          setQrCodeDataUrl(canvas.toDataURL());
-        };
-        logo.onerror = () => {
-          // If logo fails to load, just use QR code without logo
-          setQrCodeDataUrl(qrDataUrl);
-        };
-        logo.src = logoUrl;
-      };
-      qrImage.src = qrDataUrl;
-    } catch (err) {
-      console.error('Error generating QR code with logo:', err);
-      generateQrCode(text);
+      await navigator.clipboard.writeText(selectedAddress);
+      setCopied(selectedAddress);
+      toast({ title: 'Address copied', status: 'success', duration: 2000, isClosable: true });
+      setTimeout(() => setCopied(''), 2000);
+    } catch {
+      toast({ title: 'Could not copy address', status: 'error', duration: 2000, isClosable: true });
     }
   };
 
@@ -333,8 +132,8 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
   const getAddressType = (pubkey: any, index: number) => {
     if (!pubkey) return `Account ${index}`;
 
-    let accountNum: number | string | null = null;
-    if (pubkey.note) {
+    let accountNum: number | string | null = pubkey.accountIndex ?? null;
+    if (accountNum === null && pubkey.note) {
       const match = pubkey.note.match(/account\s*(\d+)/i);
       if (match) accountNum = match[1];
     }
@@ -345,7 +144,7 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
     }
     if (accountNum === null) accountNum = index;
 
-    const rawScriptType = pubkey.script_type || pubkey.scriptType;
+    const rawScriptType = assetContext?.networkId?.startsWith('bip122:') && (pubkey.script_type || pubkey.scriptType);
     const stLabel = rawScriptType ? SCRIPT_TYPE_LABELS[rawScriptType.toLowerCase()] : null;
     return stLabel ? `Account ${accountNum} · ${stLabel}` : `Account ${accountNum}`;
   };
@@ -358,161 +157,172 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
     );
   }
 
-  if (!assetContext) {
+  // A successful write emits ASSET_CONTEXT_UPDATED, remounting this view
+  // with only the new network's addresses. Never carry a prior QR forward.
+  const handleTokenSelect = async (token: ReceiveAsset) => {
+    setLoading(true);
+    // A balance can belong to a different account from the one being
+    // viewed. Only the current wallet selection can supply account fields.
+    const account = token.networkId === assetContext?.networkId ? pubkeyContext : undefined;
+    const merged =
+      token === assetContext
+        ? token
+        : {
+            ...token,
+            address: addressForRow(token.networkId, account) || undefined,
+            pubkey: undefined,
+            pubkeys: undefined,
+            balance: undefined,
+            balances: undefined,
+            valueUsd: undefined,
+            accountIndex: account?.accountIndex,
+            note: account?.note,
+            script_type: account?.script_type,
+          };
+    try {
+      const response = await chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset: merged, forReceive: true });
+      if (matchesSelection(merged, response?.assetContext ?? response)) return;
+    } catch {
+      // A missing reply cannot establish which account to display.
+    }
+    setAssetContext(null);
+    setLoading(false);
+  };
+
+  const picker =
+    balances.length > 0 &&
+    (() => {
+      // Dedup by CAIP so tokens that share a ticker but live on different
+      // chains (or different contracts within the same chain) don't
+      // collapse. Deduping by `symbol` alone let e.g. bridged vs native
+      // USDC collapse into one entry and could land a user on a QR for the
+      // wrong asset.
+      const keyFor = (t: Partial<ReceiveAsset>): string =>
+        t.caip || `${t.networkId || ''}|${t.contractAddress || ''}|${t.symbol || ''}`;
+      const seen = new Set<string>();
+      const uniqueTokens = balances.reduce((acc: ReceiveAsset[], token) => {
+        const k = keyFor(token);
+        if (!seen.has(k)) {
+          seen.add(k);
+          acc.push(token);
+        }
+        return acc;
+      }, []);
+
+      return (
+        <Box w="full">
+          <Flex
+            as="button"
+            type="button"
+            aria-label="Choose receive asset"
+            onClick={() => setIsAssetSheetOpen(true)}
+            w="full"
+            alignItems="center"
+            gap={3}
+            py={3}
+            px={1}
+            borderBottom="1px solid"
+            borderColor="kk.lineHi"
+            background="transparent"
+            cursor="pointer"
+            textAlign="left"
+            _hover={{ bg: 'kk.bg2' }}>
+            <AssetIcon src={assetContext?.icon} symbol={assetContext?.symbol} size={28} />
+            <Box flex={1} minW={0}>
+              <Text fontSize="14px" fontWeight={500} color="kk.text" isTruncated>
+                {assetContext?.name || 'Choose asset'}
+              </Text>
+              <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
+                {assetContext?.symbol}
+                {assetContext?.networkId ? ` · ${getChainDisplayName(assetContext.networkId)}` : ''}
+              </Text>
+            </Box>
+            <ChevronDownIcon color="kk.faint" />
+          </Flex>
+
+          <BottomSheet isOpen={isAssetSheetOpen} title="Receive on" onClose={() => setIsAssetSheetOpen(false)}>
+            {uniqueTokens.map(token => {
+              const chainName = getChainDisplayName(token.networkId);
+              const isSelected = keyFor(token) === keyFor(assetContext || {});
+              return (
+                <Flex
+                  as="button"
+                  type="button"
+                  textAlign="left"
+                  aria-pressed={isSelected}
+                  key={keyFor(token)}
+                  alignItems="center"
+                  gap={3}
+                  width="100%"
+                  px={2}
+                  py={3}
+                  borderRadius="10px"
+                  cursor="pointer"
+                  _hover={{ bg: 'kk.surfaceHi' }}
+                  onClick={() => {
+                    handleTokenSelect(token);
+                    setIsAssetSheetOpen(false);
+                  }}>
+                  <AssetIcon src={token.icon} symbol={token.symbol} size={28} />
+                  <Box flex={1} minW={0}>
+                    <Text fontSize="14px" fontWeight={500} color={isSelected ? 'kk.accent' : 'kk.text'} isTruncated>
+                      {token.name}
+                    </Text>
+                    {/* Chain qualifier is what makes these rows distinct:
+                            native ETH on Ethereum / Arbitrum / Optimism / Base
+                            shares a name, ticker and logo (§5). */}
+                    <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
+                      {token.symbol}
+                      {chainName && chainName !== 'Unknown' ? ` · ${chainName}` : ''}
+                    </Text>
+                  </Box>
+                  {isSelected && <CheckIcon boxSize={3} color="kk.accent" />}
+                </Flex>
+              );
+            })}
+          </BottomSheet>
+        </Box>
+      );
+    })();
+
+  // A cold Desktop cache can lack an account even on a supported chain.
+  // Keep the selector usable, without showing a QR or a previous address.
+  if (!assetContext || !pubkeyContext) {
     return (
-      <Flex align="center" justify="center" minHeight="200px">
-        <Text color="kk.faint">No asset context available</Text>
-      </Flex>
+      <VStack spacing={4} align="stretch" p={4}>
+        {picker}
+        <Box role="status" py={6} textAlign="center">
+          <Text fontWeight={600}>Address unavailable</Text>
+          <Text mt={2} color="kk.dim" fontSize="sm">
+            {expectedAsset?.networkId.startsWith('solana:')
+              ? 'Connect and unlock your KeepKey in Desktop, then try again to load this Solana address.'
+              : 'Open this account in KeepKey Desktop, then try again or choose another asset.'}
+          </Text>
+        </Box>
+        {assetContext && (
+          <Button variant="outline" onClick={() => handleTokenSelect(assetContext)}>
+            Try again
+          </Button>
+        )}
+      </VStack>
     );
   }
 
-  // Handle token selection from dropdown. Same accountIndex-preserve
-  // rule as Tokens.tsx — without it the receive QR can silently revert
-  // to account 0 after a token switch inside the drawer.
-  const handleTokenSelect = (token: any) => {
-    setLoading(true);
-    const merged = { ...token, accountIndex: token.accountIndex ?? assetContext?.accountIndex };
-    chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset: merged }, () => {
-      if (chrome.runtime.lastError) {
-        console.error('Error setting asset context:', chrome.runtime.lastError.message);
-        setLoading(false);
-        return;
-      }
-      // Re-fetch the asset context
-      chrome.runtime.sendMessage({ type: 'GET_ASSET_CONTEXT' }, response => {
-        if (chrome.runtime.lastError) {
-          console.error('Error fetching asset context:', chrome.runtime.lastError.message);
-          setLoading(false);
-          return;
-        }
-        if (response && response.assets) {
-          setAssetContext(response.assets);
-          setPubkeys(response.assets.pubkeys || []);
-        }
-        setLoading(false);
-      });
-
-      // Re-fetch pubkey context (setAssetContext automatically updates pubkeyContext in Pioneer SDK)
-      chrome.runtime.sendMessage({ type: 'GET_PUBKEY_CONTEXT' }, response => {
-        if (chrome.runtime.lastError) {
-          console.error('Error fetching pubkey context:', chrome.runtime.lastError.message);
-          return;
-        }
-        if (response && response.pubkeyContext) {
-          setPubkeyContext(response.pubkeyContext);
-          const address = response.pubkeyContext.address || response.pubkeyContext.master;
-          setSelectedAddress(address);
-        }
-      });
-    });
-  };
-
   return (
-    // Top-aligned, not vertically centred: `justify="center"` on a full-height
-    // column pushed the selector into the middle of the panel with a ~600px
-    // void above it.
     <VStack spacing={4} align="stretch" p={4} h="full" overflowY="auto">
-      {/* Asset selector — a bottom sheet, not a Menu. The popover opened over
-          the QR it was meant to describe (KEEPKEY_STYLE.md §0). */}
-      {balances.length > 0 &&
-        (() => {
-          // Dedup by CAIP so tokens that share a ticker but live on different
-          // chains (or different contracts within the same chain) don't
-          // collapse. Deduping by `symbol` alone let e.g. bridged vs native
-          // USDC collapse into one entry and could land a user on a QR for the
-          // wrong asset.
-          const keyFor = (t: any): string =>
-            t.caip || `${t.networkId || ''}|${t.contractAddress || ''}|${t.symbol || ''}`;
-          const seen = new Set<string>();
-          const uniqueTokens = balances.reduce((acc: any[], token) => {
-            const k = keyFor(token);
-            if (!seen.has(k)) {
-              seen.add(k);
-              acc.push(token);
-            }
-            return acc;
-          }, []);
+      {picker}
 
-          return (
-            <Box w="full">
-              <Flex
-                as="button"
-                onClick={() => setIsAssetSheetOpen(true)}
-                w="full"
-                alignItems="center"
-                gap={3}
-                py={3}
-                px={1}
-                borderBottom="1px solid"
-                borderColor="kk.lineHi"
-                background="transparent"
-                cursor="pointer"
-                textAlign="left"
-                _hover={{ bg: 'kk.bg2' }}>
-                <AssetIcon src={assetContext?.icon} symbol={assetContext?.symbol} size={28} />
-                <Box flex={1} minW={0}>
-                  <Text fontSize="14px" fontWeight={500} color="kk.text" isTruncated>
-                    {assetContext?.name}
-                  </Text>
-                  <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
-                    {assetContext?.symbol}
-                    {assetContext?.networkId ? ` · ${getChainDisplayName(assetContext.networkId)}` : ''}
-                  </Text>
-                </Box>
-                <ChevronDownIcon color="kk.faint" />
-              </Flex>
-
-              <BottomSheet isOpen={isAssetSheetOpen} title="Receive on" onClose={() => setIsAssetSheetOpen(false)}>
-                {uniqueTokens.map(token => {
-                  const chainName = getChainDisplayName(token.networkId);
-                  const isSelected = keyFor(token) === keyFor(assetContext || {});
-                  return (
-                    <Flex
-                      key={keyFor(token)}
-                      alignItems="center"
-                      gap={3}
-                      width="100%"
-                      px={2}
-                      py={3}
-                      borderRadius="10px"
-                      cursor="pointer"
-                      _hover={{ bg: 'kk.surfaceHi' }}
-                      onClick={() => {
-                        handleTokenSelect(token);
-                        setIsAssetSheetOpen(false);
-                      }}>
-                      <AssetIcon src={token.icon} symbol={token.symbol} size={28} />
-                      <Box flex={1} minW={0}>
-                        <Text fontSize="14px" fontWeight={500} color={isSelected ? 'kk.accent' : 'kk.text'} isTruncated>
-                          {token.name}
-                        </Text>
-                        {/* Chain qualifier is what makes these rows distinct:
-                            native ETH on Ethereum / Arbitrum / Optimism / Base
-                            shares a name, ticker and logo (§5). */}
-                        <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
-                          {token.symbol}
-                          {chainName && chainName !== 'Unknown' ? ` · ${chainName}` : ''}
-                        </Text>
-                      </Box>
-                      {isSelected && <CheckIcon boxSize={3} color="kk.accent" />}
-                    </Flex>
-                  );
-                })}
-              </BottomSheet>
-            </Box>
-          );
-        })()}
-
-      {/* QR Code with Logo — centred; the column stretches its other rows */}
-      <Box bg="white" p={4} borderRadius="xl" boxShadow="lg" alignSelf="center">
-        {qrCodeDataUrl ? (
-          <Image src={qrCodeDataUrl} alt="QR Code" boxSize="200px" />
-        ) : (
-          <Flex align="center" justify="center" boxSize="200px">
-            <Spinner />
-          </Flex>
-        )}
-      </Box>
+      {unsafe ? (
+        <Text color="kk.bad" role="alert">
+          Address mismatch. Do not use this address.
+        </Text>
+      ) : selectedAddress ? (
+        <ReceiveQr key={selectedAddress} address={selectedAddress} logo={assetContext.icon} />
+      ) : (
+        <Text color="kk.dim" role="status">
+          No address available yet. Check the selected account.
+        </Text>
+      )}
 
       {/* Address type — a segmented row, not a dropdown (design: Receive).
           One UTXO account has up to three script types; laying them out flat
@@ -534,7 +344,7 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
               <Box
                 as="button"
                 key={pubkey.note || index}
-                onClick={() => handleAccountSelect(pubkey, index)}
+                onClick={() => handleAccountSelect(pubkey)}
                 height="40px"
                 border={0}
                 borderTop="1px solid"
@@ -562,7 +372,7 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
               <Box
                 as="button"
                 key={pubkey.note || index}
-                onClick={() => handleAccountSelect(pubkey, index)}
+                onClick={() => handleAccountSelect(pubkey)}
                 display="block"
                 w="full"
                 py={2}
@@ -598,23 +408,31 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
           borderColor="kk.line">
           <Box flex={1} minW={0}>
             <Text className="kk-eyebrow" mb={2}>
-              {getAddressType(
-                pubkeys.find(p => addressForPubkey(p) === selectedAddress) || pubkeys[0],
-                pubkeys.findIndex(p => addressForPubkey(p) === selectedAddress),
-              )}
+              {pubkeyContext ? getAddressType(pubkeyContext, pubkeys.indexOf(pubkeyContext)) : 'Select an account'}
             </Text>
-            <Text className="mono" fontSize="12.5px" color="kk.text" wordBreak="break-all" lineHeight={1.5}>
+            <Text className="mono" fontSize="12.5px" color="kk.text" wordBreak="break-all" lineHeight={1.5} dir="ltr">
               {selectedAddress}
             </Text>
           </Box>
-
-          {/* Copy button */}
+        </Flex>
+        <Flex gap={2} align="center" mt={3} justify="flex-end">
+          {selectedAddress && (
+            <ShowAddress
+              networkId={assetContext.networkId}
+              row={pubkeyContext}
+              address={selectedAddress}
+              accountLabel={getAddressType(pubkeyContext, pubkeys.indexOf(pubkeyContext))}
+              onMismatch={address => setMismatched(previous => new Set(previous).add(address))}
+              devicePresent={devicePresent}
+            />
+          )}
           <IconButton
             aria-label="Copy address"
-            icon={hasCopied ? <CheckIcon /> : <CopyIcon />}
+            icon={copied && copied === selectedAddress ? <CheckIcon /> : <CopyIcon />}
             variant="ghost"
-            color={hasCopied ? 'kk.good' : 'kk.faint'}
-            size="sm"
+            color={copied && copied === selectedAddress ? 'kk.good' : 'kk.dim'}
+            isDisabled={!selectedAddress || unsafe}
+            size="md"
             onClick={copyToClipboard}
           />
         </Flex>
@@ -625,6 +443,18 @@ export function Receive({ onClose, balances = [] }: ReceiveProps) {
         Only send {assetContext?.symbol} to this address. Sending other assets may result in permanent loss.
       </Text>
     </VStack>
+  );
+}
+
+function ReceiveQr({ address, logo }: { address: string; logo?: string }) {
+  const [src, setSrc] = useState('');
+  const [failed, setFailed] = useState(false);
+  useEffect(() => loadReceiveQr(address, logo, setSrc, () => setFailed(true)), [address, logo]);
+  if (!src && failed) return <Text color="kk.warn">QR code unavailable</Text>;
+  return (
+    <Flex bg="white" p={4} borderRadius="xl" boxShadow="lg" alignSelf="center" align="center" justify="center">
+      {src ? <Image src={src} alt="Receive address QR code" boxSize="200px" /> : <Spinner color="black" />}
+    </Flex>
   );
 }
 

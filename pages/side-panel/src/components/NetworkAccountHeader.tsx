@@ -5,14 +5,18 @@ import { SettingsIcon, RepeatIcon } from '@chakra-ui/icons';
 import { NetworkIdToChain } from '@extension/shared';
 
 import type { NetworkItem, AccountItem, CustomEvmNetwork, NetworkAccountHeaderProps } from './header/headerTypes';
-import { getChainFamily, buildNetworkList, buildAccountList, supportsMultiAccount } from './header/headerUtils';
+import type { PanelContextMessage } from './addressDisplay';
+import { buildNetworkList, buildAccountList, supportsMultiAccount } from './header/headerUtils';
 import NetworkDropdown from './header/NetworkDropdown';
 import AccountDropdown from './header/AccountDropdown';
 import AddNetworkModal from './header/AddNetworkModal';
 
 const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
   keepkeyState,
+  showSelection = true,
+  excludedNetworks,
   deviceLocked,
+  devicePresent,
   isRefreshing,
   onSettingsOpen,
   onRefresh,
@@ -43,7 +47,10 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
   const isPaired = keepkeyState === 5;
 
   // Derived data
-  const networks = useMemo(() => buildNetworkList(pubkeys, customEvmNetworks), [pubkeys, customEvmNetworks]);
+  const networks = useMemo(
+    () => buildNetworkList(pubkeys, customEvmNetworks).filter(n => !excludedNetworks?.has(n.networkId)),
+    [pubkeys, customEvmNetworks, excludedNetworks],
+  );
 
   const accounts = useMemo(
     () => (selectedNetworkId ? buildAccountList(pubkeys, selectedNetworkId, ethAccounts) : []),
@@ -99,8 +106,9 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
 
   // Listen for asset context changes and state changes
   useEffect(() => {
-    const listener = (message: any) => {
-      if (message.type === 'KEEPKEY_STATE_CHANGED' && message.state === 5) {
+    const listener = (message: PanelContextMessage, sender: chrome.runtime.MessageSender) => {
+      if (sender.id !== chrome.runtime.id || sender.tab) return;
+      if (message.type === 'BALANCES_UPDATED' || (message.type === 'KEEPKEY_STATE_CHANGED' && message.state === 5)) {
         fetchPubkeys();
       }
       if (message.type === 'ASSET_CONTEXT_UPDATED' && message.assetContext?.networkId) {
@@ -130,12 +138,9 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [fetchPubkeys]);
 
-  // Pure data setter — sends SET_ASSET_CONTEXT and updates local
-  // hasAssetContext. Returns the asset object so click handlers can
-  // pass it to onSelectNetwork. Side-effects (drawer-open) live in the
-  // click handlers, NOT here, so the auto-default effect can call this
-  // without triggering an unprompted AssetDetail drawer on cold start.
-  const setAssetContext = useCallback(
+  // The parent commits explicit switches. Restoring the header from worker
+  // state must never overwrite a token or reset the active dApp account.
+  const selectAsset = useCallback(
     (networkId: string, account: AccountItem) => {
       const chainSymbol = NetworkIdToChain[networkId];
       const net = networks.find(n => n.networkId === networkId);
@@ -163,11 +168,11 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
         script_type: account.scriptType,
         note: account.note,
       };
-      chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset });
+      if (onSelectNetwork) onSelectNetwork(asset);
+      else chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset });
       setHasAssetContext(true);
-      return asset;
     },
-    [networks],
+    [networks, onSelectNetwork],
   );
 
   // Network selected — user-initiated, opens AssetDetail.
@@ -178,11 +183,10 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
       const defaultAcc = accts.find(a => a.isDefault) || accts[0];
       if (defaultAcc) {
         setSelectedAccountKey(defaultAcc.key);
-        const asset = setAssetContext(net.networkId, defaultAcc);
-        if (onSelectNetwork) onSelectNetwork(asset);
+        selectAsset(net.networkId, defaultAcc);
       }
     },
-    [pubkeys, ethAccounts, setAssetContext, onSelectNetwork],
+    [pubkeys, ethAccounts, selectAsset],
   );
 
   // Account selected — user-initiated, opens AssetDetail.
@@ -190,11 +194,10 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
     (account: AccountItem) => {
       setSelectedAccountKey(account.key);
       if (selectedNetworkId) {
-        const asset = setAssetContext(selectedNetworkId, account);
-        if (onSelectNetwork) onSelectNetwork(asset);
+        selectAsset(selectedNetworkId, account);
       }
     },
-    [selectedNetworkId, setAssetContext, onSelectNetwork],
+    [selectedNetworkId, selectAsset],
   );
 
   // Auto-select an account when accounts/desired identifiers change.
@@ -204,13 +207,6 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
   //   3. Restore target by accountIndex (multi-account EVM)
   //   4. Current selection if still valid (no desired* set)
   //   5. isDefault → first account
-  //
-  // Also pushes SET_ASSET_CONTEXT so the stored asset matches the
-  // dropdown — but only when the chosen key actually changes, otherwise
-  // the ASSET_CONTEXT_UPDATED broadcast that comes back would feed
-  // desired* and re-fire the effect indefinitely. The `silent` style
-  // for setAssetContext (it no longer calls onSelectNetwork) keeps
-  // this auto-default from opening AssetDetail unprompted.
   useEffect(() => {
     if (accounts.length === 0) return;
 
@@ -221,13 +217,7 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
       null;
 
     if (target) {
-      // Always clear desired* (one-shot), only push to background when
-      // the account actually changes.
-      const changed = target.key !== selectedAccountKey;
-      if (changed) {
-        setSelectedAccountKey(target.key);
-        if (selectedNetworkId) setAssetContext(selectedNetworkId, target);
-      }
+      if (target.key !== selectedAccountKey) setSelectedAccountKey(target.key);
       if (desiredNote !== null) setDesiredNote(null);
       if (desiredScriptType !== null) setDesiredScriptType(null);
       if (desiredAccountIndex !== null) setDesiredAccountIndex(null);
@@ -241,17 +231,8 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
     const defaultAcc = accounts.find(a => a.isDefault) || accounts[0];
     if (defaultAcc) {
       setSelectedAccountKey(defaultAcc.key);
-      if (selectedNetworkId) setAssetContext(selectedNetworkId, defaultAcc);
     }
-  }, [
-    accounts,
-    selectedAccountKey,
-    desiredNote,
-    desiredScriptType,
-    desiredAccountIndex,
-    selectedNetworkId,
-    setAssetContext,
-  ]);
+  }, [accounts, selectedAccountKey, desiredNote, desiredScriptType, desiredAccountIndex, selectedNetworkId]);
 
   // Account add/remove. EVM dispatches to ADD_ETH_ACCOUNT / REMOVE_ETH_ACCOUNT
   // (cross-chain ethAccountsStorage); other supported families (non-Bitcoin
@@ -333,7 +314,12 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
             v2 retires the gradient shield (KEEPKEY_STYLE.md §0) — an 8px LED
             plus a mono label says which device and what state in one line,
             and leaves the header room for the chain/account pills. */}
-        <DeviceReadout state={keepkeyState} deviceLocked={deviceLocked} onClick={onHome} />
+        <DeviceReadout
+          state={keepkeyState}
+          deviceLocked={deviceLocked}
+          devicePresent={devicePresent}
+          onClick={onHome}
+        />
 
         {/* Spacer — the header is `minmax(0,1fr) auto` (readout | icons). The
             chain/account pills deliberately do NOT live here; see the sub-bar
@@ -366,7 +352,7 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
           readout fighting for width at 400px, and the pills are context for
           the screen below, not for the device. Account sits left and chain
           right, matching the design. */}
-      {isPaired && hasAssetContext && networks.length > 0 && (
+      {isPaired && showSelection && hasAssetContext && networks.length > 0 && (
         <Flex
           alignItems="center"
           justifyContent="space-between"
@@ -395,7 +381,6 @@ const NetworkAccountHeader: React.FC<NetworkAccountHeaderProps> = ({
         </Flex>
       )}
 
-      {/* Add Network Modal */}
       <AddNetworkModal isOpen={isNetworkModalOpen} onClose={onNetworkModalClose} onSubmit={handleAddNetwork} />
     </Box>
   );

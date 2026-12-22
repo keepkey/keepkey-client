@@ -36,9 +36,14 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({
 
   const selected = accounts.find(a => a.key === selectedAccountKey) || accounts[0] || null;
 
-  const handleCopy = (address: string, key: string) => {
+  const handleCopy = async (address: string, key: string) => {
     if (!address) return;
-    navigator.clipboard.writeText(address);
+    try {
+      await navigator.clipboard.writeText(address);
+    } catch {
+      toast({ title: 'Could not copy address', status: 'error', duration: 2000 });
+      return;
+    }
     setCopiedKey(key);
     toast({ title: 'Address copied!', status: 'success', duration: 1500 });
     setTimeout(() => setCopiedKey(null), 2000);
@@ -75,7 +80,7 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({
           isTruncated
           maxW="100px"
           className={hasMultiple ? undefined : 'mono'}>
-          {hasMultiple ? selected?.label || 'Account' : selected ? formatAddress(selected.address) : ''}
+          {hasMultiple || !selected?.address ? selected?.label || 'Account' : formatAddress(selected.address)}
         </Text>
         {!hasMultiple && selected?.address && (
           <IconButton
@@ -159,17 +164,19 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({
                   }}
                 />
               )}
-              <IconButton
-                icon={copiedKey === account.key ? <CheckIcon /> : <CopyIcon />}
-                aria-label="Copy address"
-                size="xs"
-                variant="ghost"
-                color={copiedKey === account.key ? 'kk.good' : undefined}
-                onClick={e => {
-                  e.stopPropagation();
-                  handleCopy(account.address, account.key);
-                }}
-              />
+              {account.address && (
+                <IconButton
+                  icon={copiedKey === account.key ? <CheckIcon /> : <CopyIcon />}
+                  aria-label="Copy address"
+                  size="xs"
+                  variant="ghost"
+                  color={copiedKey === account.key ? 'kk.good' : undefined}
+                  onClick={e => {
+                    e.stopPropagation();
+                    handleCopy(account.address, account.key);
+                  }}
+                />
+              )}
               {isSelected && <CheckIcon boxSize={3} color="kk.accent" />}
             </Flex>
           );

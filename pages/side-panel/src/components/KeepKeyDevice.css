@@ -1,0 +1,262 @@
+/* A KeepKey enclosure in local 3D coordinates. 100cqw is the width of the
+   hardware at either size. Keep the OLED as live text on the glass plane. */
+.kk-device {
+  display: block;
+  container-type: inline-size;
+  width: 92%;
+  max-width: 360px;
+  margin: 0 auto;
+}
+.kk-device-scene {
+  display: block;
+  position: relative;
+  height: 56cqw;
+  perspective: 320cqw;
+}
+.kk-device-scene::before {
+  content: '';
+  position: absolute;
+  inset: 73% 3% 3%;
+  border-radius: 50%;
+  background: #000;
+  filter: blur(3.5cqw);
+  opacity: 0.85;
+}
+.kk-device-body {
+  position: absolute;
+  left: 0;
+  top: 7cqw;
+  width: 100%;
+  height: 41cqw;
+  transform-style: preserve-3d;
+  transform: rotateX(-16deg) rotateY(-5deg);
+}
+.kk-device-body > span {
+  position: absolute;
+  backface-visibility: hidden;
+}
+.kk-device-glass,
+.kk-device-back {
+  inset: 0;
+  border-radius: 1.2cqw;
+}
+.kk-device-back {
+  transform: rotateY(180deg) translateZ(6cqw);
+  background: #545961;
+}
+.kk-device-top,
+.kk-device-bottom {
+  left: 0;
+  width: 100%;
+  height: 12cqw;
+  border-radius: 0.7cqw;
+  background:
+    linear-gradient(
+      to bottom,
+      #ffffff80,
+      transparent 5%,
+      transparent 43%,
+      #22252c 45%,
+      #06070a 47%,
+      #303239 50%,
+      #15171d 77%,
+      #393b3f 98%
+    ),
+    linear-gradient(95deg, #86888b, #e0e1e3 9%, #a3a7ae 24%, #666971 60%, #aaadb2 84%, #ecedf0 98%, #66676c);
+}
+.kk-device-top {
+  top: -6cqw;
+  transform: rotateX(90deg);
+  transform-style: preserve-3d;
+}
+.kk-device-bottom {
+  bottom: -6cqw;
+  transform: rotateX(-90deg);
+}
+.kk-device-end {
+  top: 0;
+  width: 12cqw;
+  height: 100%;
+  border-radius: 0.8cqw;
+  background: linear-gradient(90deg, #08090c, #2d3036 51%, #0d0f11 54%, #52545a 55%, #878a8d 98%, #373a3f);
+}
+.kk-device-left {
+  left: -6cqw;
+  transform: rotateY(-90deg);
+}
+.kk-device-right {
+  right: -6cqw;
+  transform: rotateY(90deg);
+}
+.kk-device-switch {
+  position: absolute;
+  right: 8%;
+  top: 0;
+  width: 5.6cqw;
+  height: 5.6cqw;
+  border-radius: 50%;
+  background: #363941;
+  box-shadow:
+    0 0 0 0.45cqw #212329,
+    0.6cqw 0.6cqw 1.3cqw #111b;
+  transform: translateZ(0.15cqw);
+  transform-style: preserve-3d;
+}
+.kk-device-switch::before,
+.kk-device-switch::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #62646a, #c8cad0 30%, #919398 80%, #464850);
+  transform: translateZ(0.55cqw);
+}
+.kk-device-switch::after {
+  transform: translateZ(1.1cqw);
+  background: linear-gradient(155deg, #fcfcfe, #a4a8ad);
+  box-shadow: inset 0 0 0 0.25cqw #eee;
+}
+.kk-device-glass {
+  transform: translateZ(6cqw);
+  display: grid;
+  place-items: center;
+  background:
+    linear-gradient(119deg, #ffffff24, #ffffff09 25%, transparent 25.3%, transparent 72%, #ffffff04 72.3%, #ffffff10),
+    linear-gradient(165deg, #13151a, #050609 46%, #08090b);
+  box-shadow:
+    inset 0 0 0 0.38cqw #060709,
+    inset 0.18cqw 0.45cqw 0 0.32cqw #72757a,
+    inset -0.18cqw -0.4cqw 0 0.28cqw #272a30,
+    inset 0 0 1.6cqw 0.8cqw #000;
+}
+.kk-oled {
+  display: flex;
+  align-items: center;
+  gap: 4cqw;
+  color: #f3f8ff;
+  text-shadow: 0 0 0.6cqw #aecfff5c;
+}
+.kk-oled-qr {
+  width: 22cqw;
+  height: 22cqw;
+  background: currentColor;
+}
+.kk-oled-title {
+  display: block;
+  margin-bottom: 1.1cqw;
+  font:
+    700 3.2cqw/1.1 'Instrument Sans',
+    sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+.kk-oled-address {
+  display: block;
+  font:
+    500 4.9cqw/1.27 'Geist Mono',
+    monospace;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  text-align: left;
+  user-select: all;
+}
+.kk-device-mini {
+  width: 44px;
+  flex: none;
+  margin: 0;
+}
+.kk-device-mini .kk-device-body {
+  transform: rotateX(-28deg) rotateY(-23deg) rotateZ(-7deg);
+}
+.kk-device-mini .kk-device-glass {
+  border-radius: 4cqw;
+  box-shadow: inset 0 0 0 1.3cqw #999b9f;
+}
+.kk-device-mark {
+  width: 15cqw;
+  color: #fff;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .kk-device:not(.kk-device-mini, .kk-device-hero) .kk-device-body {
+    animation: kk-face-device 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  .kk-device-mini .kk-device-body {
+    transition: transform 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  button:enabled:is(:hover, :focus-visible) .kk-device-mini .kk-device-body {
+    transform: rotateX(-12deg) rotateY(-4deg);
+  }
+  @keyframes kk-face-device {
+    from {
+      transform: translateZ(-36cqw) rotateX(-36deg) rotateY(-27deg) rotateZ(-6deg);
+    }
+  }
+}
+
+/* Only the decorative device responds to the pointer. An address remains
+   stationary during comparison. The controls never invoke a device call. */
+.kk-device-hero {
+  width: min(76%, 262px, 38vh);
+  margin-block: 6px;
+}
+.kk-device-hero .kk-device-scene {
+  height: 57cqw;
+  background: radial-gradient(ellipse closest-side at 52% 57%, #ad843527, transparent);
+}
+.kk-device-hero .kk-device-body {
+  transform: rotateX(-21deg) rotateY(-14deg) rotateZ(-4deg);
+}
+.kk-device-hero .kk-device-glass {
+  overflow: hidden;
+}
+.kk-device-hero .kk-device-glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(115deg, transparent 16%, #ffffff0d 36%, transparent 39%);
+}
+.kk-device-wordmark {
+  display: block;
+  width: 27cqw;
+  height: auto;
+  color: #f1f6ff;
+  stroke: currentColor;
+  stroke-width: 3;
+  filter: drop-shadow(0 0 1.5cqw #bddeff4d);
+}
+.kk-device-logo {
+  display: block;
+  width: 21cqw;
+  height: 21cqw;
+  object-fit: contain;
+  filter: brightness(1.2) drop-shadow(0 0 1.8cqw #bddeff40);
+}
+.kk-device-mini .kk-device-logo {
+  width: 28cqw;
+  height: 28cqw;
+}
+.kk-device-name {
+  max-width: 78cqw;
+  font:
+    600 6cqw 'Geist Mono',
+    monospace;
+  color: #f3f8ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .kk-device-hero .kk-device-body,
+  .kk-device-hero .kk-device-glass::after {
+    transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .kk-device-hero .kk-device-body {
+    transform: rotateX(var(--kk-pitch, -21deg)) rotateY(var(--kk-yaw, -14deg)) rotateZ(var(--kk-roll, -4deg));
+  }
+  .kk-device-hero .kk-device-glass::after {
+    transform: translateX(var(--kk-light, 0%));
+  }
+}

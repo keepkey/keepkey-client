@@ -9,16 +9,32 @@ interface SwapResponse {
   status: number;
   data?: any;
   error?: string;
+  kind?: 'broadcast_unknown' | 'user_rejected' | 'insufficient_swap_balance';
+}
+
+export class SwapExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly kind?: SwapResponse['kind'],
+  ) {
+    super(message);
+  }
 }
 
 function send(action: string, payload: Record<string, unknown> = {}): Promise<SwapResponse> {
   return new Promise(resolve => {
     try {
       chrome.runtime.sendMessage({ type: 'SWAP_REQUEST', action, ...payload }, (resp: SwapResponse) => {
-        if (chrome.runtime.lastError) {
-          resolve({ ok: false, status: 0, error: chrome.runtime.lastError.message });
+        const lastError = chrome.runtime.lastError;
+        if (lastError || !resp) {
+          resolve({
+            ok: false,
+            status: 0,
+            error: lastError?.message || 'No response from background',
+            kind: action === 'execute' ? 'broadcast_unknown' : undefined,
+          });
         } else {
-          resolve(resp || { ok: false, status: 0, error: 'No response from background' });
+          resolve(resp);
         }
       });
     } catch (e: any) {
@@ -41,7 +57,10 @@ export async function fetchSwapQuote(params: SwapQuoteParams, foreground = false
 
 export async function executeSwap(params: ExecuteSwapParams): Promise<SwapResult> {
   const r = await send('execute', { params });
-  if (!r.ok) throw new Error(r.error || 'Swap failed');
+  if (!r.ok) throw new SwapExecutionError(r.error || 'Swap failed', r.kind);
+  if (typeof r.data?.txid !== 'string' || !r.data.txid.trim()) {
+    throw new SwapExecutionError('Desktop did not confirm submission.', 'broadcast_unknown');
+  }
   return r.data as SwapResult;
 }
 
@@ -69,11 +88,9 @@ export interface SwapHistoryQuery {
   offset?: number;
 }
 
-/** Swap history from the vault tracker DB. Empty list when unavailable
- *  (endpoint missing / passphrase wallet / no swaps yet) — never throws. */
+/** An unavailable history cannot establish that no swap was submitted. */
 export async function fetchSwapHistory(params: SwapHistoryQuery = {}): Promise<SwapHistoryRecord[]> {
   const r = await send('history', { params });
-  if (!r.ok) return [];
-  const data = r.data as any;
-  return (data?.entries as SwapHistoryRecord[]) || [];
+  if (!r.ok || !Array.isArray(r.data?.entries)) throw new Error(r.error || 'Could not load swap history.');
+  return r.data.entries as SwapHistoryRecord[];
 }

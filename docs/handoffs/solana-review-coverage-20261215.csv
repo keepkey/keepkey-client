@@ -1,0 +1,12 @@
+Case,Evidence,Direction,Route or condition,Instructions,Fixture,First known constraint,Firmware,Vault,BEX,Physical screen count,Next step
+A,Physical QA,USDC to SOL,Unknown,4,Missing,USDC input control requires 3 instructions,Expanded,No local catalog match,No JupiterZ marker,Unknown,Obtain structural example at unsigned preview
+B,Physical QA,USDC to SOL,Unknown,7,Missing,USDC input control requires 3 instructions,Expanded,No local catalog match,No JupiterZ marker,Unknown,Obtain structural example at unsigned preview
+C1,Synthetic control,USDC to SOL,JupiterZ maker unwrap,3,test_usdc_to_sol_with_temporary_wsol,None,Two screens expected,Native parser expected,Recognized,Untested,Check device terms and cancellation
+C2,Synthetic control,SOL to USDC,JupiterZ account creation,4,test_sol_to_usdc_with_ata_creation,None,Two screens expected,Native parser expected,Recognized,Untested,Check rent disclosure and cancellation
+N1,Firmware negative control,USDC to SOL,Additional debit,4,test_unexpected_transfer,Unexpected transfer,Must avoid compact review,Check fallback,Check fallback,Untested,Retain this negative when adding four-instruction layouts
+G1,Search target,SOL to USDC,Existing token account without setup,Unknown,Needed,Unknown,Unclassified,Unclassified,Unclassified,Untested,Determine if a separate valid layout exists
+G2,Search target,Both,Wrapped SOL setup and closure,Unknown,Needed,Unknown,Unclassified,Unclassified,Unclassified,Untested,Verify rent and closure destination
+G3,Search target,Both,Other budget instructions or priority tips,Unknown,Needed,Unknown,Unclassified,Unclassified,Unclassified,Untested,Account for every debit and fee payer
+G4,Search target,Both,Exact output or different Fill extension,Unknown,Needed,Unknown,Unclassified,Unclassified,Unclassified,Untested,Check maximum debit and fee semantics
+G5,Search target,Both,Jupiter router with address lookups,Unknown,Needed,Unknown,Unclassified,Unclassified,Unclassified,Untested,Check independent account verification and certified coverage
+G6,Search target,Both,Alternate signers or other programs,Unknown,Needed,Unknown,Unclassified,Unclassified,Unclassified,Untested,Keep unverified effects on expanded review or refuse

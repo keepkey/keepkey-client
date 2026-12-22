@@ -36,3 +36,18 @@ export function siteFromSender(
   }
   return { siteUrl: url?.href || origin || 'Unknown site', origin };
 }
+
+/** Chrome supplies these fields. A page-supplied label, origin, tab ID
+ * or request flag can never establish that the panel built a transfer. */
+export function isSidePanelSender(
+  sender: { id?: string; origin?: string; url?: string },
+  extensionId: string,
+): boolean {
+  const origin = 'chrome-extension://' + extensionId;
+  return (
+    !!extensionId &&
+    sender.id === extensionId &&
+    sender.origin === origin &&
+    sender.url?.split(/[?#]/, 1)[0] === origin + '/side-panel/index.html'
+  );
+}

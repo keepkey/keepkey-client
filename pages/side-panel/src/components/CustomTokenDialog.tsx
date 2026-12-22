@@ -1,3 +1,4 @@
+import { IssueNotice } from '../approval/RequestIssue';
 import React, { useState, useEffect } from 'react';
 import {
   Modal,
@@ -17,7 +18,7 @@ import {
   Spinner,
   IconButton,
 } from '@chakra-ui/react';
-import { FaSearch, FaPlus, FaTimes, FaSpinner, FaCheckCircle, FaExclamationTriangle } from 'react-icons/fa';
+import { FaSearch, FaPlus, FaTimes, FaSpinner, FaCheckCircle } from 'react-icons/fa';
 import { type CustomToken } from '@extension/storage';
 
 interface CustomTokenDialogProps {
@@ -116,10 +117,10 @@ export const CustomTokenDialog = ({
       setValidationResult(result);
 
       if (!result.valid) {
-        setErrorMessage(result.error || 'Failed to validate token');
+        setErrorMessage('Couldn’t verify this token. Check the contract address and selected network.');
       }
-    } catch (error: any) {
-      setErrorMessage(error.message || 'Failed to validate token');
+    } catch {
+      setErrorMessage('Check the contract address and network connection, then try again.');
       setValidationResult(null);
     } finally {
       setIsValidating(false);
@@ -147,10 +148,10 @@ export const CustomTokenDialog = ({
           setSuccessMessage('');
         }, 2000);
       } else {
-        setErrorMessage(result.message || 'Failed to add token');
+        setErrorMessage('Couldn’t add this token. Refresh your token list and check the contract address.');
       }
-    } catch (error: any) {
-      setErrorMessage(error.message || 'Failed to add token');
+    } catch {
+      setErrorMessage('Couldn’t add this token. Refresh your token list before trying again.');
     } finally {
       setIsProcessing(false);
     }
@@ -167,10 +168,10 @@ export const CustomTokenDialog = ({
         setSuccessMessage(`${token.symbol} removed`);
         setTimeout(() => setSuccessMessage(''), 2000);
       } else {
-        setErrorMessage('Failed to remove token');
+        setErrorMessage('Couldn’t remove this token. Refresh your token list before trying again.');
       }
-    } catch (error: any) {
-      setErrorMessage(error.message || 'Failed to remove token');
+    } catch {
+      setErrorMessage('Couldn’t remove this token. Refresh your token list before trying again.');
     } finally {
       setIsProcessing(false);
     }
@@ -246,12 +247,7 @@ export const CustomTokenDialog = ({
             )}
 
             {errorMessage && (
-              <Box p={3} bg="red.900" color="red.200" borderRadius="lg">
-                <HStack spacing={2}>
-                  <FaExclamationTriangle />
-                  <Text fontSize="sm">{errorMessage}</Text>
-                </HStack>
-              </Box>
+              <IssueNotice issue={{ icon: 'blocked', title: 'Check the token', description: errorMessage }} />
             )}
 
             {/* Custom Tokens List */}

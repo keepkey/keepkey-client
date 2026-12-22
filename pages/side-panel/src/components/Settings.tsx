@@ -1,26 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { VStack, HStack, Avatar, Text, Switch, Link, Button, Image, Box, Code, useToast } from '@chakra-ui/react';
-import { CopyIcon } from '@chakra-ui/icons';
+import { CopyIcon, RepeatIcon } from '@chakra-ui/icons';
 import {
   maskingSettingsStorage,
-  requestStorage,
-  approvalStorage,
-  completedStorage,
-  assetContextStorage,
-  blockchainStorage,
-  blockchainDataStorage,
-  dappStorage,
-  keepKeyApiKeyStorage,
-  web3ProviderStorage,
-  customEvmNetworksStorage,
-  ethAccountsStorage,
   testnetSettingsStorage,
   agentModeStorage,
   agentControlStorage,
 } from '@extension/storage';
 import { AGENT_MCP_COMMAND } from './agentMcpCommand';
-
-const TAG = ' | Settings | ';
+import { clearWalletStorage } from '../panelWallet';
 
 const Settings = () => {
   const toast = useToast(); // For showing a success/failure message
@@ -33,6 +21,24 @@ const Settings = () => {
   const [showTestnets, setShowTestnets] = useState(false);
   const [agentMode, setAgentMode] = useState(false);
   const [agentControl, setAgentControl] = useState(true);
+  const [isClearing, setIsClearing] = useState(false);
+  const [isReloading, setIsReloading] = useState(false);
+
+  const reloadWallet = async () => {
+    if (isClearing || isReloading) return;
+    setIsReloading(true);
+    const response = await chrome.runtime.sendMessage({ type: 'RELOAD_ACTIVE_WALLET' }).catch(() => null);
+    setIsReloading(false);
+    toast({
+      title: response?.success ? 'Active Vault wallet loaded' : 'Couldn’t load the active wallet',
+      description: response?.success
+        ? 'Open Receive and select Show on KeepKey to compare your address.'
+        : 'Connect and unlock your KeepKey in Vault, then try again.',
+      status: response?.success ? 'success' : 'warning',
+      duration: 5000,
+      isClosable: true,
+    });
+  };
 
   // Fetch initial masking settings from storage
   useEffect(() => {
@@ -140,73 +146,34 @@ const Settings = () => {
     setMaskingSettings(prev => ({ ...prev, enablePhantomMasking: newValue }));
   };
 
-  const clearCustomStorages = async () => {
-    try {
-      console.log(TAG, 'Clearing all custom storages...');
-
-      // Each storage exposes its own "clear" affordance (clearEvents,
-      // clearContext, clearWeb3Provider) or the raw `.set` from the base
-      // storage helper. Run in parallel via allSettled so one failure
-      // doesn't strand the others. Masking settings are deliberately left
-      // alone — they're user preferences, not accumulated data, and
-      // "clear everything I added" shouldn't reset privacy toggles.
-      const results = await Promise.allSettled([
-        keepKeyApiKeyStorage.saveApiKey(''),
-        requestStorage.clearEvents(),
-        approvalStorage.clearEvents(),
-        completedStorage.clearEvents(),
-        assetContextStorage.clearContext(),
-        blockchainStorage.set(() => []),
-        blockchainDataStorage.set(() => ({})),
-        dappStorage.set(() => []),
-        // Sites allowed to read the Hive account name (Keychain requestAccount).
-        chrome.storage.local.remove('hiveConnectedOrigins'),
-        web3ProviderStorage.clearWeb3Provider(),
-        // User-added EVM networks. The header dropdown reads this directly,
-        // so omitting it from the clear meant "reset everything" left the
-        // list intact and stale networks kept showing up after clear.
-        customEvmNetworksStorage.set(() => []),
-        // Extra ETH accounts persist separately from paths/pubkeys — on
-        // startup the background rehydrates saved indices and re-adds the
-        // derivation paths. Without clearing this, "All persisted data has
-        // been removed" was a lie that reappeared at the next reload.
-        // Reset to [0] (account 0 is the implicit baseline).
-        ethAccountsStorage.set(() => [0]),
-      ]);
-
-      const failures = results.filter(r => r.status === 'rejected');
-      if (failures.length > 0) {
-        console.warn(TAG, `Clear-all completed with ${failures.length} failure(s):`, failures);
-      }
-      console.log(TAG, 'All custom storages cleared successfully.');
+  const handleClearStorage = async () => {
+    if (isClearing) return;
+    setIsClearing(true);
+    if (await clearWalletStorage()) {
       toast({
-        title: failures.length === 0 ? 'Storage cleared' : 'Storage partially cleared',
-        description:
-          failures.length === 0
-            ? 'All persisted data has been removed.'
-            : `${results.length - failures.length}/${results.length} storages cleared. Check the console for details.`,
-        status: failures.length === 0 ? 'success' : 'warning',
+        title: 'Wallet data cleared',
+        description: 'KeepKey Client is restarting. Reconnect to Desktop to load your wallet.',
+        status: 'success',
         duration: 4000,
-        isClosable: true,
       });
-    } catch (error) {
-      console.error(TAG, 'Error clearing custom storages:', error);
-      toast({
-        title: 'Clear failed',
-        description: (error as Error)?.message || 'Unexpected error while clearing storages.',
-        status: 'error',
-        duration: 4000,
-        isClosable: true,
-      });
+      return;
     }
+    setIsClearing(false);
+    toast({
+      title: 'Could not confirm wallet data was cleared',
+      description: 'Retry before using another KeepKey. Some cached accounts may remain.',
+      status: 'error',
+      duration: 5000,
+      isClosable: true,
+    });
   };
 
   const handleForceReset = () => {
     chrome.runtime.sendMessage({ type: 'RESET_APP' }, response => {
       if (response?.success) {
         toast({
-          title: 'App Reset',
-          description: 'The app has been reset successfully. Please reconnect your wallet.',
+          title: 'Restarting KeepKey Client',
+          description: 'Saved wallet data will remain on this browser.',
           status: 'success',
           duration: 5000,
           isClosable: true,
@@ -251,6 +218,27 @@ const Settings = () => {
 
   return (
     <VStack spacing={4}>
+      <VStack align="stretch" w="100%" spacing={1}>
+        <Text fontWeight="semibold">KeepKey Client {chrome.runtime.getManifest().version}</Text>
+        <Text fontSize="sm" color="kk.dim">
+          For supported ERC-20 approvals, review the spending limit in this panel before continuing to Desktop.
+        </Text>
+      </VStack>
+      <VStack align="stretch" w="100%" spacing={2}>
+        <Button
+          variant="keycapSecondary"
+          leftIcon={<RepeatIcon />}
+          onClick={reloadWallet}
+          isDisabled={isClearing}
+          isLoading={isReloading}
+          loadingText="Loading wallet…">
+          Use active Vault wallet
+        </Button>
+        <Text fontSize="sm" color="kk.dim">
+          Connect and unlock your KeepKey in Vault first. This closes pending reviews. Sites may need to reconnect. Your
+          pairing, settings and history stay here.
+        </Text>
+      </VStack>
       {/* More Docs Link - Prominent and on top */}
       <Link href="https://docs.keepkey.com" isExternal>
         <Button variant="solid" size="lg" w="100%" mt={4} mb={6}>
@@ -430,13 +418,24 @@ const Settings = () => {
           This setting may conflict with these apps if also enabled.
         </Text>
 
-        {/* Force Reset Button */}
-        <Button variant="destructive" w="100%" onClick={clearCustomStorages}>
+        <Text fontSize="sm" color="kk.dim">
+          Clear Storage removes cached accounts, balances, activity, custom networks and the Desktop pairing from this
+          extension. Your KeepKey and privacy preferences stay unchanged.
+        </Text>
+        <Button
+          variant="destructive"
+          w="100%"
+          onClick={handleClearStorage}
+          isDisabled={isReloading}
+          isLoading={isClearing}
+          loadingText="Clearing…">
           Clear Storage
         </Button>
 
-        {/* Force Reset Button */}
-        <Button variant="destructive" w="100%" onClick={handleForceReset}>
+        <Text fontSize="sm" color="kk.dim">
+          Force Reset App restarts the extension and keeps saved wallet data.
+        </Text>
+        <Button variant="destructive" w="100%" onClick={handleForceReset} isDisabled={isClearing || isReloading}>
           Force Reset App
         </Button>
 

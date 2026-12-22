@@ -66,6 +66,11 @@ const clip = (v: unknown): unknown => {
 };
 
 export function recordProviderCall(entry: ProviderLogEntry): void {
+  if (entry.chain === 'solana' || entry.method.startsWith('solana_')) {
+    // Never copy wallets, transaction bytes, error bodies or signatures into the debug ring.
+    const { ts, chain, method, durationMs, errorCode } = entry;
+    entry = { ts, chain, method, durationMs, errorCode, origin: '', params: undefined };
+  }
   logBuffer.push({
     ...entry,
     params: clip(entry.params),
@@ -90,7 +95,8 @@ export function registerPending(req: Omit<PendingRequest, 'key'>): string {
   // uuid (not crypto.randomUUID): the Web Crypto global isn't exposed in the
   // node/vitest test env, and `uuid` is already a dep + bundles for the SW.
   const key = uuidv4();
-  pendingRequests.set(key, { ...req, key });
+  const privateSolana = req.chain === 'solana' || req.method.startsWith('solana_');
+  pendingRequests.set(key, { ...req, key, ...(privateSolana ? { params: undefined } : {}) });
   return key;
 }
 

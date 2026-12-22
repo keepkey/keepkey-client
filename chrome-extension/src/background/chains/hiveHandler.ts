@@ -37,6 +37,7 @@ function hiveAddressN(role: keyof typeof HIVE_ROLES = 'active', accountIndex = 0
 // posting-key ops when a dApp actually needs them.
 let cachedPubkey: string | null = null;
 let cachedAccountName: string | null = null;
+let hiveSession = 0;
 
 // Read-only account info cache for the UI (list/receive/balance). TTL-bounded
 // so the dashboard reflects balance changes, and an in-flight promise so the
@@ -56,6 +57,7 @@ export function onHiveResolved(listener: () => void) {
 }
 
 export function resetHiveState() {
+  hiveSession++;
   cachedIdentity = null;
   cachedPubkey = null;
   cachedAccountName = null;
@@ -111,6 +113,16 @@ function syncWalletIdentity(): string | null {
   }
   return identity;
 }
+
+// Identity alone cannot detect a reset followed by a reconnect to the same wallet.
+function currentHiveSession(session: number): boolean {
+  return session === hiveSession && currentWalletIdentity() === cachedIdentity;
+}
+
+function assertHiveSession(session: number) {
+  if (!currentHiveSession(session)) throw createProviderRpcError(4100, 'Hive wallet changed. Review again.');
+}
+
 // Devices for which the one-shot foreground fallback already ran this worker
 // lifetime, so a persistent failure cannot turn every poll into a device read.
 const foregroundFallbackTried = new Set<string>();
@@ -152,9 +164,11 @@ async function readHivePubkeyFromVault(foreground: boolean): Promise<string> {
 /** Derive the active-role STM public key via the vault. */
 async function getHivePublicKey(foreground = false): Promise<string> {
   const identity = syncWalletIdentity();
+  const session = hiveSession;
   if (cachedPubkey) return cachedPubkey;
   const deviceId = wallet.getDeviceId();
   const stored = await loadStoredHivePubkey(identity);
+  assertHiveSession(session);
   if (stored) {
     cachedPubkey = stored;
     return stored;
@@ -166,6 +180,7 @@ async function getHivePublicKey(foreground = false): Promise<string> {
     } catch (error) {
       // Vault's own UI derives Hive keys outside its REST address cache, so a
       // cached-only read can miss forever; one foreground read fixes it.
+      assertHiveSession(session);
       const triedKey = deviceId ?? 'unknown';
       if (
         foreground ||
@@ -183,22 +198,26 @@ async function getHivePublicKey(foreground = false): Promise<string> {
       throw createProviderRpcError(4100, `Hive requires firmware 7.15.0+: ${(error as Error).message}`);
     throw error;
   }
+  assertHiveSession(session);
   if (!address) throw createProviderRpcError(-32603, 'Vault returned no Hive public key');
-  // The wallet may have changed while the vault read was in flight.
-  if (syncWalletIdentity() !== identity) return address;
   cachedPubkey = address;
   await storeHivePubkey(identity, deviceId, address);
+  assertHiveSession(session);
   return address;
 }
 
 /** Resolve the on-chain account name owning our active key (Pioneer lookup). */
 async function getHiveAccount(): Promise<{ name: string; pubkey: string }> {
+  syncWalletIdentity();
+  const session = hiveSession;
   const pubkey = await getHivePublicKey(true);
+  assertHiveSession(session);
   if (cachedAccountName) return { name: cachedAccountName, pubkey };
   const resp = await fetch(`${PIONEER_URL}/api/v1/hive/account/${encodeURIComponent(pubkey)}`, {
     signal: AbortSignal.timeout(20_000),
   });
   const data = await resp.json();
+  assertHiveSession(session);
   if (!data.success || data.noAccount || !data.account?.name) {
     throw createProviderRpcError(
       4100,
@@ -259,13 +278,15 @@ async function fetchHivePriceUsd(): Promise<string> {
   }
 }
 
-async function fetchHiveAccountInfo(): Promise<HiveAccountInfo> {
+async function fetchHiveAccountInfo(session: number): Promise<HiveAccountInfo> {
   try {
     const pubkey = await getHivePublicKey();
+    assertHiveSession(session);
     const resp = await fetch(`${PIONEER_URL}/api/v1/hive/account/${encodeURIComponent(pubkey)}`, {
       signal: AbortSignal.timeout(20_000),
     });
     const data = await resp.json();
+    assertHiveSession(session);
     if (!data.success || data.noAccount || !data.account?.name) {
       return { ok: false, reason: 'no-account' };
     }
@@ -300,11 +321,11 @@ export async function getHiveAccountInfo(): Promise<HiveAccountInfo> {
   syncWalletIdentity();
   if (cachedInfo && Date.now() - cachedInfoAt < HIVE_INFO_TTL_MS) return cachedInfo;
   if (inflightInfo) return inflightInfo;
-  const startedFor = cachedIdentity;
-  const request: Promise<HiveAccountInfo> = fetchHiveAccountInfo()
-    .then(result => {
+  const session = hiveSession;
+  const request: Promise<HiveAccountInfo> = fetchHiveAccountInfo(session)
+    .then((result): HiveAccountInfo => {
       // A wallet change mid-flight: this answer belongs to the old seed.
-      if (cachedIdentity !== startedFor) return result;
+      if (!currentHiveSession(session)) return { ok: false, reason: 'wallet-changed' };
       // Cache successes; leave a failure uncached so the next call retries.
       if (result.ok) {
         const changed =

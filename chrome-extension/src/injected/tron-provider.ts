@@ -40,6 +40,12 @@ type WalletRequestFn = (
 ) => void;
 
 const TRONGRID_URL = 'https://api.trongrid.io';
+const emptyAddress = () => ({
+  base58: false as string | false,
+  hex: false as string | false,
+  name: false as string | false,
+  type: -1,
+});
 
 // Subset of bs58 used to convert between Tron base58 and hex addresses.
 // A full base58 impl already lives in solana-wallet-standard.ts but it's
@@ -186,6 +192,7 @@ export class KeepKeyTronProvider {
 
   private address: string | null = null;
   private hexAddress: string | null = null;
+  private session = 0;
   private readonly emitter = new EventEmitter();
   private readonly walletRequest: WalletRequestFn;
 
@@ -193,6 +200,22 @@ export class KeepKeyTronProvider {
     this.walletRequest = walletRequest;
     this.tronWeb = this.buildTronWeb();
     this.tronLink = this.buildTronLink();
+  }
+
+  resetAccounts(): void {
+    this.session++;
+    if (this.address === null) return;
+    this.address = null;
+    this.hexAddress = null;
+    this.tronWeb.ready = false;
+    this.tronWeb.defaultAddress = emptyAddress();
+    this.tronLink.ready = false;
+    this.fireMessage('setAccount', { address: '', name: '', type: -1 });
+    this.fireMessage('accountsChanged', { address: '' });
+  }
+
+  private checkSession(session: number) {
+    if (session !== this.session) throw toProviderError({ code: 4100, message: 'Tron wallet changed. Connect again.' });
   }
 
   /** Populate cached address state — called after a successful connect. */
@@ -248,22 +271,41 @@ export class KeepKeyTronProvider {
       ready: false,
       tronWeb: null as any, // Populated below, after tronWeb exists.
       request: async ({ method, params }: { method: string; params?: any }): Promise<any> => {
+        const session = this.session;
         switch (method) {
           case 'tron_requestAccounts':
           case 'tron_accounts': {
-            const address = await promisifyRequest(this.walletRequest, 'tron_requestAccounts', []);
-            if (!address || typeof address !== 'string') {
-              return { code: 4001, message: 'User denied account access' };
+            try {
+              const address = await promisifyRequest(this.walletRequest, 'tron_requestAccounts', []);
+              this.checkSession(session);
+              if (!isTronBase58(address)) {
+                this.resetAccounts();
+                return { code: 4001, message: 'User denied account access' };
+              }
+              this.setAddress(address);
+              this.checkSession(session);
+              return { code: 200, message: 'ok' };
+            } catch (error) {
+              if (session === this.session) this.resetAccounts();
+              throw error;
             }
-            this.setAddress(address);
-            return { code: 200, message: 'ok' };
           }
-          default:
+          default: {
             // TronLink's request() passes arbitrary methods through —
             // mirror that rather than whitelisting, so future method
             // additions on the handler side work without changing this
             // file.
-            return promisifyRequest(this.walletRequest, method, Array.isArray(params) ? params : [params]);
+            const result = await promisifyRequest(
+              this.walletRequest,
+              method,
+              Array.isArray(params) ? params : [params],
+            );
+            if (
+              ['tron_connect', 'tron_getAccount', 'request_accounts', 'request_pubkeys', 'get_address'].includes(method)
+            )
+              this.checkSession(session);
+            return result;
+          }
         }
       },
       on: (event: string, handler: Function) => this.emitter.on(event, handler),
@@ -392,12 +434,7 @@ export class KeepKeyTronProvider {
       // rather than on window.tronLink.
       isTronLink: true,
       ready: false,
-      defaultAddress: {
-        base58: false as string | false,
-        hex: false as string | false,
-        name: false as string | false,
-        type: -1,
-      },
+      defaultAddress: emptyAddress(),
       fullNode: { host: TRONGRID_URL },
       solidityNode: { host: TRONGRID_URL },
       eventServer: { host: TRONGRID_URL },

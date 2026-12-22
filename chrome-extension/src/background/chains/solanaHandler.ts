@@ -1,5 +1,7 @@
+import { checkJupiterZRequest, checkOrderDeadline, readJupiterZOrder, type JupiterZOrder } from './solana-jupiterz';
 import { buildViaDesktop } from './buildViaDesktop';
-import { readFromVault, VAULT_LOCKED_MESSAGE } from '../vaultDeviceAccess';
+import { readFromVault } from '../vaultDeviceAccess';
+import { readSolanaVaultResponse, solanaConnectionError } from './solanaVaultResponse';
 import { SIGNING_TIMEOUT_MS } from '../../signingTimeouts';
 import { requestStorage, accountsByNetworkStorage, assetContextStorage } from '@extension/storage';
 import { SOLANA_DEVNET } from '../testnetPresets';
@@ -9,7 +11,12 @@ import { createProviderRpcError, createTimeoutError } from '../utils';
 import { signatureComplete } from '../signatureComplete';
 import { assertMatchingClearSignReport, getClearSignReport, type ClearSignReport } from '../clearSignReport';
 import { requireMessageSigningFirmware } from '../firmware';
-import { summarizeSolanaTx } from './solanaTxSummary';
+import { parseSolanaWire, summarizeSolanaTx } from './solanaTxSummary';
+import { jupiterPreview, type VaultSolanaDecode } from './solanaJupiterPreview';
+import { assertSolanaReportBytes, assertSolanaSignedWire } from './solanaSignedWire';
+import { checkSolanaBroadcastLifetime, getSolanaTwoStepSupport, prepareTwoStepTransfer } from './solanaTwoStepApi';
+import type { SignedNativeTransfer } from './solanaTwoStepApi';
+import { AccountTxError } from '../accountTxConfirmation';
 import { ensureQueryKey } from '../pioneerKey';
 
 const TAG = ' | solanaHandler | ';
@@ -76,7 +83,35 @@ async function getSolanaRpcUrl(): Promise<string> {
 const cachedAddresses = new Map<number, string>();
 
 /** Reset cached state (call when device disconnects or wallet re-inits) */
+let solanaSession = 0;
+function assertSolanaSession(session: number) {
+  if (session !== solanaSession) throw createProviderRpcError(4100, 'Solana wallet changed. Review again.');
+}
+// Only a browser-identified side panel can cancel an in-flight order.
+// Remove the handle before submitting. The provider may already have it.
+const activeOrders = new Map<string, { controller: AbortController; origin?: string }>();
+// Chrome's service worker may need to reconnect to Vault. Include that
+// time, without trusting a timestamp from the page or persisting a timer.
+const arrivals = new WeakMap<object, number>();
+export function noteSolanaRequest(info: { method?: string; chain?: string } | undefined) {
+  if (
+    info?.chain === 'solana' &&
+    (info.method === 'solana_signTransaction' || info.method === 'solana_signAndSendTransaction')
+  ) {
+    arrivals.set(info, performance.now());
+  }
+}
+export function cancelJupiterZOrder(id: string): boolean {
+  const pending = activeOrders.get(id);
+  if (!pending) return false;
+  pending.controller.abort();
+  activeOrders.delete(id);
+  return true;
+}
 export function resetSolanaState() {
+  solanaSession++;
+  for (const pending of activeOrders.values()) pending.controller.abort();
+  activeOrders.clear();
   cachedAddresses.clear();
 }
 
@@ -88,8 +123,8 @@ export function resetSolanaState() {
 export async function prefetchSolanaPubkey(): Promise<void> {
   try {
     await getSolanaAddress();
-  } catch (e: any) {
-    console.log(TAG, 'Solana prefetch skipped:', e?.message || e);
+  } catch {
+    console.debug(TAG, 'Solana prefetch skipped');
   }
 }
 
@@ -99,6 +134,7 @@ export async function prefetchSolanaPubkey(): Promise<void> {
  * account — a single account's derivation failure doesn't block the others.
  */
 export async function prefetchSolanaAccounts(): Promise<void> {
+  const session = solanaSession;
   let indices: number[] = [0];
   try {
     indices = await accountsByNetworkStorage.getAccounts(SOLANA_NETWORK_ID);
@@ -106,10 +142,11 @@ export async function prefetchSolanaAccounts(): Promise<void> {
     /* fall back to account 0 only */
   }
   for (const idx of indices) {
+    if (session !== solanaSession) return;
     try {
       await getSolanaAddress(idx);
-    } catch (e: any) {
-      console.log(TAG, `Solana prefetch account ${idx} skipped:`, e?.message || e);
+    } catch {
+      console.debug(TAG, 'Solana account prefetch skipped');
     }
   }
 }
@@ -274,7 +311,8 @@ function resolveSolanaAccountIndex(params: any[], requestInfo: any): number {
   if (typeof addr === 'string') {
     const match = wallet.getPubkeys(SOLANA_NETWORK_ID).find((pk: any) => pk.address === addr);
     if (match) return typeof match.accountIndex === 'number' ? match.accountIndex : 0;
-    throw createProviderRpcError(4000, `Unknown Solana account: ${addr}`);
+    for (const [index, cached] of cachedAddresses) if (cached === addr) return index;
+    throw createProviderRpcError(4000, 'Unknown Solana account');
   }
   return 0;
 }
@@ -294,9 +332,11 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
   }
 
   // Not cached — need the device.
+  const session = solanaSession;
   if (!wallet.isDeviceConnected() && !foreground) {
     // Try one probe in case device was plugged in after start
     const reachable = await wallet.probeDevice();
+    assertSolanaSession(session);
     if (!reachable) {
       throw createProviderRpcError(
         -32603,
@@ -305,21 +345,33 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
     }
   }
 
+  return readSolanaAccount(accountIndex, foreground, session);
+}
+
+async function readSolanaAccount(
+  accountIndex: number,
+  foreground: boolean,
+  session: number,
+  accept?: (address: string) => Promise<boolean>,
+): Promise<string> {
   const sdk = wallet.getSdk();
   const address_n = solanaAddressN(accountIndex);
   const result = await readFromVault(sdk, '/addresses/solana', { address_n }, foreground);
+  assertSolanaSession(session);
 
   const address = result.address || result;
   if (!address || typeof address !== 'string') {
     throw createProviderRpcError(-32603, 'Vault returned invalid Solana address');
   }
+  if (accept && !(await accept(address))) throw new Error('Solana account changed during Receive.');
+  assertSolanaSession(session);
 
   cachedAddresses.set(accountIndex, address);
 
   // Persist to the shared pubkey cache so future watch-only sessions have it.
   try {
     await wallet.addPubkey({
-      note,
+      note: solanaNote(accountIndex),
       networks: [SOLANA_NETWORK_ID],
       type: 'address',
       address,
@@ -330,11 +382,38 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
       script_type: 'solana',
       accountIndex,
     });
-  } catch (e) {
-    console.warn(TAG, 'Failed to cache Solana address:', e);
+  } catch {
+    console.warn(TAG, 'Could not cache Solana address');
   }
 
+  assertSolanaSession(session);
   return address;
+}
+
+/** Called only for an explicit Receive selection. A cached-only prefetch can
+ * miss even on an unlocked device. Rebuild the public wallet row, not just
+ * the signing handler's in-memory address, before committing the selection. */
+export async function loadSolanaReceiveAccount(
+  selection: { accountIndex?: number; note?: string; address?: string },
+  isCurrent: () => boolean,
+): Promise<void> {
+  const session = solanaSession;
+  const index = selection.accountIndex ?? Number(selection.note?.match(/^Solana account (\d+)$/)?.[1] ?? 0);
+  if (!Number.isInteger(index) || index < 0 || index >= 0x80000000) return;
+  if (selection.note && selection.note !== solanaNote(index)) return;
+  if (selection.address && selection.accountIndex == null && !selection.note) return;
+  const saved = await accountsByNetworkStorage.getAccounts(SOLANA_NETWORK_ID);
+  if (!saved.includes(index) || !(await wallet.isActiveWalletReady()) || !isCurrent()) return;
+  assertSolanaSession(session);
+  const existing = () => wallet.getPubkeys(SOLANA_NETWORK_ID).find(pk => pk.note === solanaNote(index));
+  if (existing()?.address) return;
+  await readSolanaAccount(index, true, session, async address => {
+    if (address.length > 44 || base58Decode(address).length !== 32) return false;
+    if (selection.address && selection.address !== address) return false;
+    if (!isCurrent() || !(await wallet.isActiveWalletReady())) return false;
+    const current = existing()?.address;
+    return isCurrent() && (!current || current === address);
+  });
 }
 
 /**
@@ -372,31 +451,27 @@ function buildEvent(requestInfo: any, method: string, params: any[]) {
   };
 }
 
-/**
- * Attach a decoded summary of a dApp transaction to its approval event, so the
- * card shows what it does instead of "TO: N/A". A decode failure is surfaced
- * as an error on the card rather than hidden — the device still signs only
- * what the user approves there.
- */
-async function withTxSummary(event: any, txArray: number[], params: any[], requestInfo: any) {
-  try {
-    const signer = await getSolanaAddress(resolveSolanaAccountIndex(params, requestInfo), true);
-    event.solanaTx = summarizeSolanaTx(Uint8Array.from(txArray), signer);
-  } catch (e: any) {
-    event.solanaTxError = e?.message || String(e);
-  }
-  return event;
-}
-
 /** Save event to storage + open popup + wait for user approval */
 async function requestUserApproval(
   event: any,
   requestInfo: any,
   method: string,
   params: any[],
-  requireApproval: (networkId: string, requestInfo: any, chain: any, method: string, params: any) => Promise<any>,
+  requireApproval: (
+    networkId: string,
+    requestInfo: any,
+    chain: any,
+    method: string,
+    params: any,
+    deadline?: number,
+    review?: { signal: AbortSignal; onShown: () => void },
+  ) => Promise<any>,
+  review?: { signal: AbortSignal; onShown: () => void },
 ) {
-  await requestStorage.addEvent(event);
+  const order: JupiterZOrder | undefined = event.jupiterZ;
+  if (order) checkOrderDeadline(order);
+  const saved = await requestStorage.addEvent(event);
+  if (saved === false) throw createProviderRpcError(-32603, 'Failed to create approval event');
   chrome.runtime
     .sendMessage({
       action: 'TRANSACTION_CONTEXT_UPDATED',
@@ -410,9 +485,15 @@ async function requestUserApproval(
     'solana',
     method,
     params,
+    order?.expiresAt,
+    review,
   );
+  if (order) {
+    checkOrderDeadline(order);
+    if (approval?.timedOut) throw createTimeoutError('Solana approval timed out. Request a new quote.');
+  }
   if (!approval?.success) {
-    throw createProviderRpcError(4001, 'User rejected the request');
+    throw createProviderRpcError(4001, 'User rejected the request', undefined, 'user_rejected');
   }
 }
 
@@ -426,45 +507,26 @@ function getApiKey(): string {
   return key;
 }
 
-/**
- * Sign a Solana transaction via direct REST call to the vault.
- *
- * POST /solana/sign-transaction { raw_tx: base64, address_n: [...] }
- * Response: { signature: base64(64 bytes), serializedTx: base64(full signed tx) }
- *
- * The vault replaces the dummy 64-byte signature at bytes 1-64 in raw_tx
- * with the real Ed25519 signature from the device.
- */
-/**
- * Ask the vault what a transaction DOES, before the user is asked to approve it.
- *
- * The vault runs this same decoder inside its signing gate, but that happens
- * AFTER the extension has already collected the user's approval — so without
- * this call the approval card has nothing to render and shows "N/A" over a real
- * transfer. Decode-only: no device, no signing (see /solana/decode-transaction).
- *
- * Never throws: a decode failure must still reach the card, as an explicit
- * error the user can see, never as a missing field that reads like "nothing is
- * being moved".
- */
-async function decodeTransactionViaRest(txBase64: string): Promise<{
-  solanaDecoded?: any;
-  solanaDecodeError?: string;
-  requiresBlindSigningConsent?: boolean;
-}> {
+/** Vault's independent decode is advisory. Never hide a failed lookup or decode. */
+async function decodeTransactionViaRest(txBase64: string, timeoutMs = 15_000): Promise<VaultSolanaDecode> {
   try {
     const resp = await fetch(`${VAULT_URL}/solana/decode-transaction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getApiKey()}` },
       body: JSON.stringify({ raw_tx: txBase64 }),
+      redirect: 'error',
       // No device involved, so this is a plain RPC-speed call — but it does one
       // ALT lookup for v0 messages. Short timeout: the approval card is waiting.
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
       return { solanaDecodeError: `vault decode failed: HTTP ${resp.status}`, requiresBlindSigningConsent: true };
     }
-    return await resp.json();
+    const result = await resp.json();
+    if (!result?.solanaDecoded && !result?.solanaDecodeError && !result?.firmwareCannotSign) {
+      throw new Error('Vault returned no Solana decode');
+    }
+    return result;
   } catch (e: any) {
     return {
       solanaDecodeError: `${e?.name || 'Error'}: ${e?.message || String(e)}`,
@@ -473,31 +535,146 @@ async function decodeTransactionViaRest(txBase64: string): Promise<{
   }
 }
 
-/**
- * Build an approval event for a dApp-supplied transaction, with the decode
- * attached. Every tx approval must go through here: buildEvent() alone leaves
- * unsignedTx undefined, and the card then renders an empty payment table.
- */
-async function buildTxApprovalEvent(requestInfo: any, method: string, params: any[], txBase64: string, owner: string) {
+// Site-supplied bytes stay immutable from the first synchronous snapshot.
+// A hardware order never enters the Desktop-built transfer refresh path.
+async function buildTxApprovalEvent(requestInfo: any, method: string, params: any[], accountIndex: number) {
+  const started = arrivals.get(requestInfo) ?? performance.now();
+  arrivals.delete(requestInfo);
+  const session = solanaSession;
+  const bytes = params[0];
+  if (!Array.isArray(bytes) || bytes.length > 1232 || bytes.some(b => !Number.isInteger(b) || b < 0 || b > 255)) {
+    throw createProviderRpcError(4000, 'Invalid Solana transaction bytes');
+  }
+  const requestedOwner = params[1]?.accountAddress ?? requestInfo?.solanaAccountAddress;
+  const original = Uint8Array.from(bytes);
+  const txBase64 = toBase64(Array.from(original));
+  const order = readJupiterZOrder(original);
+  const timingId = order ? uuidv4() : undefined;
+  const mark = (stage: string) => {
+    if (order) console.debug('[JupiterZ]', timingId, stage, Math.round(performance.now() - started), 'ms');
+  };
+  if (order) {
+    // The content bridge independently correlates the page reply. Scope
+    // even preflight failures to this order, never the page's counter.
+    requestInfo.id = uuidv4();
+    mark('parsed');
+    checkOrderDeadline(order);
+    if (params[1]?.chain && params[1].chain !== 'solana:mainnet')
+      throw createProviderRpcError(4000, 'JupiterZ requires Solana mainnet');
+  }
+  let wire;
+  try {
+    wire = parseSolanaWire(original);
+  } catch (e) {
+    throw createProviderRpcError(4000, `Cannot review Solana transaction: ${e instanceof Error ? e.message : e}`);
+  }
+  const owner = await getSolanaAddress(accountIndex, true);
+  const checkSession = () => {
+    assertSolanaSession(session);
+    if (order) checkOrderDeadline(order);
+  };
+  checkSession();
+  mark('signer');
+  if (requestedOwner != null && requestedOwner !== owner) {
+    throw createProviderRpcError(4100, 'The selected Solana account changed. Reconnect and review the order again.');
+  }
+  if (wire.signers.filter(address => address === owner).length !== 1) {
+    throw createProviderRpcError(4000, 'The selected Solana account is not a signer of this transaction');
+  }
+  if (order) {
+    checkJupiterZRequest(
+      original,
+      order,
+      owner,
+      solanaAddressN(accountIndex),
+      method === 'solana_signAndSendTransaction',
+    );
+    if ((await assetContextStorage.get())?.networkId === SOLANA_DEVNET.networkId)
+      throw createProviderRpcError(4000, 'JupiterZ requires Solana mainnet');
+    checkSession();
+  }
+  const previewBudget = order ? Math.max(1, Math.min(3000, order.expiresAt - Date.now())) : undefined;
   const [decoded, reportResult] = await Promise.all([
-    decodeTransactionViaRest(txBase64),
-    getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner })
+    decodeTransactionViaRest(txBase64, previewBudget).finally(() => mark('decode')),
+    getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner }, previewBudget)
+      .finally(() => mark('report'))
       .then(clearSignReport => ({ clearSignReport }))
       .catch((e: any) => ({ clearSignReportError: e?.message || String(e) })),
   ]);
+  checkSession();
+  const desktopOrder = decoded.solanaDecoded?.jupiterZ;
+  if (order || desktopOrder) {
+    if (
+      !order ||
+      !desktopOrder ||
+      decoded.solanaDecodeError ||
+      decoded.solanaDecoded?.feePayer !== order.maker ||
+      Object.entries(order).some(([key, value]) => desktopOrder[key as keyof JupiterZOrder] !== value)
+    ) {
+      throw createProviderRpcError(
+        4000,
+        'JupiterZ order does not match the Desktop preview. Check the connected Vault build.',
+      );
+    }
+    const report = 'clearSignReport' in reportResult ? reportResult.clearSignReport : undefined;
+    if (!matchesOrderReport(report, order) || decoded.firmwareCannotSign) {
+      throw createProviderRpcError(4000, 'Vault could not review the original JupiterZ order. Request a new quote.');
+    }
+  }
+  if ('clearSignReport' in reportResult) {
+    assertSolanaReportBytes(original, reportResult.clearSignReport, wire.messageOffset);
+  }
   const event: any = buildEvent(requestInfo, method, params);
-  event.unsignedTx = { kind: 'solana', txBase64, ...decoded };
+  event.unsignedTx = { ...decoded, kind: 'solana', txBase64 };
+  event.solanaTx = summarizeSolanaTx(wire, owner);
+  if (order) event.jupiterZ = order;
+  else event.jupiterPreview = jupiterPreview(wire, owner, decoded);
   Object.assign(event, reportResult);
-  return event;
+  mark('ready');
+  return { event, txBase64, owner, order, checkSession, mark };
+}
+
+// The alpha performs a native review of the trade terms. It does not
+// authenticate deployed code. Never turn a new or missing desktop report
+// into an implicit upgrade of the P1 warning.
+function matchesOrderReport(report: ClearSignReport | undefined, order: JupiterZOrder): boolean {
+  return (
+    report?.chain === 'Solana' &&
+    (report.version === 1 || report.version === 2) &&
+    report.transactionFingerprint === order.messageSha256 &&
+    report.descriptor?.expiresAt === order.expiresAt &&
+    report.descriptor.source === 'none' &&
+    report.descriptor.authenticated === false &&
+    report.protectionLevel === 'P1' &&
+    ['success', 'incomplete', 'unavailable'].includes(report.simulation?.status)
+  );
 }
 
 async function signTransactionViaRest(
   txBase64: string,
-  accountIndex = 0,
-  preflightReport?: ClearSignReport,
-  eventId?: string,
-): Promise<{ signature: string; serializedTx: string }> {
+  accountIndex: number,
+  owner: string,
+  event: {
+    id: string;
+    type: string;
+    jupiterZ?: JupiterZOrder;
+    unsignedTx: { firmwareCannotSign?: boolean };
+    clearSignReport?: ClearSignReport;
+  },
+  cancelSignal?: AbortSignal,
+): Promise<{ serializedTx: string }> {
+  const { clearSignReport: preflightReport, id: eventId, jupiterZ: order } = event;
+  if (order) checkOrderDeadline(order);
+  if (event.unsignedTx.firmwareCannotSign === true) {
+    throw createProviderRpcError(4000, 'KeepKey firmware cannot sign this Solana transaction');
+  }
+  if (preflightReport?.protectionLevel === 'P0') {
+    throw createProviderRpcError(4000, 'Vault blocked this Solana transaction');
+  }
   const apiKey = getApiKey();
+  const timeout = AbortSignal.timeout(
+    order ? Math.max(1, Math.min(SIGNING_TIMEOUT_MS, order.expiresAt - Date.now())) : SIGNING_TIMEOUT_MS,
+  );
   let resp: Response;
   try {
     resp = await fetch(`${VAULT_URL}/solana/sign-transaction`, {
@@ -512,38 +689,59 @@ async function signTransactionViaRest(
       }),
       // Wait on the user holding the device button — see the matching
       // comment in signMessageViaRest for the rationale.
-      signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
+      redirect: 'error',
+      signal: cancelSignal ? AbortSignal.any([timeout, cancelSignal]) : timeout,
     });
-  } catch (e: any) {
-    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-      throw createTimeoutError('Vault signing timed out');
+  } catch (error) {
+    if (order) checkOrderDeadline(order);
+    throw solanaConnectionError(error);
+  }
+  if (order) checkOrderDeadline(order);
+  const result = await readSolanaVaultResponse(resp, true);
+  if (order) {
+    checkOrderDeadline(order);
+    if (!matchesOrderReport(result?.clearSignReport, order)) {
+      throw createProviderRpcError(-32603, 'Vault did not return a matching JupiterZ report');
     }
-    throw createProviderRpcError(-32603, `Vault connection failed: ${e.message}`);
   }
-
-  if (!resp.ok) {
-    if (resp.status === 423) throw Object.assign(new Error(VAULT_LOCKED_MESSAGE), { status: 423 });
-    const text = await resp.text().catch(() => '');
-    throw createProviderRpcError(-32603, `Vault sign failed (${resp.status}): ${text}`);
-  }
-
-  const result = await resp.json();
   const clearSignVerification = assertMatchingClearSignReport(preflightReport, result.clearSignReport);
+  if (result.clearSignReport?.protectionLevel === 'P0') {
+    throw createProviderRpcError(-32603, 'Vault blocked this Solana transaction');
+  }
+  const serializedTx = result.serializedTx || result.serialized;
+  if (typeof serializedTx !== 'string' || !serializedTx) {
+    throw createProviderRpcError(-32603, 'Vault returned no signed transaction data');
+  }
+
+  // A matching report alone says nothing about the returned wire. Check it
+  // before storing success, returning any bytes to the site or broadcasting.
+  try {
+    await assertSolanaSignedWire(
+      Uint8Array.from(fromBase64(txBase64)),
+      Uint8Array.from(fromBase64(serializedTx)),
+      owner,
+      event.type !== 'solana_signTransaction',
+      result.clearSignReport,
+    );
+  } catch (e) {
+    throw createProviderRpcError(-32603, `Invalid signed Solana transaction: ${e instanceof Error ? e.message : e}`);
+  }
+  if (order) {
+    checkOrderDeadline(order);
+    if (
+      typeof result.signature !== 'string' ||
+      result.signature !== toBase64(fromBase64(serializedTx).slice(65, 129))
+    ) {
+      throw createProviderRpcError(-32603, 'Missing or mismatched JupiterZ taker signature');
+    }
+  }
   if (eventId) {
     await requestStorage.updateEventById(eventId, {
       clearSignVerification,
       ...(result.clearSignReport ? { clearSignReport: result.clearSignReport } : {}),
     });
   }
-  const serializedTx = result.serializedTx || result.serialized || '';
-  if (!serializedTx) {
-    throw createProviderRpcError(-32603, 'Vault returned no signed transaction data');
-  }
-
-  return {
-    signature: result.signature || '',
-    serializedTx,
-  };
+  return { serializedTx };
 }
 
 /**
@@ -576,20 +774,10 @@ async function signMessageViaRest(messageBase64: string, accountIndex = 0): Prom
       // out" panel even though the device was still happily waiting.
       signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
     });
-  } catch (e: any) {
-    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-      throw createTimeoutError('Vault sign-message timed out');
-    }
-    throw createProviderRpcError(-32603, `Vault connection failed: ${e.message}`);
+  } catch (error) {
+    throw solanaConnectionError(error);
   }
-
-  if (!resp.ok) {
-    if (resp.status === 423) throw Object.assign(new Error(VAULT_LOCKED_MESSAGE), { status: 423 });
-    const text = await resp.text().catch(() => '');
-    throw createProviderRpcError(-32603, `Vault sign-message failed (${resp.status}): ${text}`);
-  }
-
-  const result = await resp.json();
+  const result = await readSolanaVaultResponse(resp, true);
   console.log(TAG, 'signMessageViaRest result keys:', Object.keys(result));
 
   // Extract the 64-byte Ed25519 signature (base64-encoded)
@@ -639,18 +827,10 @@ async function signOffchainMessageViaRest(
       }),
       signal: AbortSignal.timeout(SIGNING_TIMEOUT_MS),
     });
-  } catch (e: any) {
-    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-      throw createTimeoutError('Vault Solana sign-offchain timed out');
-    }
-    throw createProviderRpcError(-32603, `Vault connection failed: ${e.message}`);
+  } catch (error) {
+    throw solanaConnectionError(error);
   }
-  if (!resp.ok) {
-    if (resp.status === 423) throw Object.assign(new Error(VAULT_LOCKED_MESSAGE), { status: 423 });
-    const text = await resp.text().catch(() => '');
-    throw createProviderRpcError(-32603, `Vault Solana sign-offchain failed (${resp.status}): ${text}`);
-  }
-  const result = await resp.json();
+  const result = await readSolanaVaultResponse(resp, true);
   if (!result?.signature || !result?.publicKey) {
     throw createProviderRpcError(-32603, 'Vault returned no Solana off-chain signature');
   }
@@ -899,6 +1079,74 @@ async function broadcastViaRpc(signedTxBase64: string): Promise<string> {
   throw createProviderRpcError(-32603, `All ${ordered.length} Solana RPCs failed broadcast: ${last}`);
 }
 
+// Parse the exact typed decimal. Floating point rounding can turn a
+// different approval amount into the same u64 on the wire.
+function nativeLamports(amount: string): bigint {
+  const text = String(amount).trim();
+  if (!/^(?:[0-9]{1,11}(?:[.][0-9]{0,9})?|[.][0-9]{1,9})$/.test(text)) {
+    throw createProviderRpcError(4000, 'Enter a SOL amount with at most nine decimal places');
+  }
+  const [whole, fraction = ''] = text.split('.');
+  const value = BigInt(whole || '0') * 1000000000n + BigInt(fraction.padEnd(9, '0'));
+  if (value <= 0n || value > 0xffffffffffffffffn) throw createProviderRpcError(4000, 'Invalid SOL amount');
+  return value;
+}
+
+async function assertMainnetSession(session: number) {
+  const ctx = await assetContextStorage.get();
+  if (
+    session !== solanaSession ||
+    ctx?.networkId !== SOLANA_NETWORK_ID ||
+    ctx.caip !== SOLANA_NETWORK_ID + '/slip44:501'
+  ) {
+    throw new Error('The Solana network or wallet changed. Review a new transfer.');
+  }
+}
+
+// Pioneer can accept a transaction even if its response is lost. Never
+// automatically submit again or send a changed transaction to a second RPC.
+async function submitReviewedTransfer(result: SignedNativeTransfer, session: number): Promise<string> {
+  await assertMainnetSession(session);
+  const key = await ensureQueryKey();
+  const rpc = await getSolanaRpcUrl();
+  if (!SOLANA_MAINNET_RPC_URLS.includes(rpc)) throw new Error('Expected Solana mainnet');
+  await checkSolanaBroadcastLifetime(rpc, result.lifetime);
+  await assertMainnetSession(session);
+  return submitOnce(result, key);
+}
+
+// A lost response may mean the provider already accepted the signed wire.
+async function submitOnce(result: { serializedTx: string; signature: string }, key: string, order?: JupiterZOrder) {
+  if (order) checkOrderDeadline(order);
+  try {
+    const response = await fetch(PIONEER_BROADCAST_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: key },
+      body: JSON.stringify({ networkId: SOLANA_NETWORK_ID, serialized: result.serializedTx }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(order ? Math.min(10_000, Math.max(1, order.expiresAt - Date.now())) : 30000),
+    });
+    const data = await response.json();
+    const ids = [data?.txid, data?.results?.txid].filter(id => id != null);
+    if (
+      response.ok &&
+      !data?.error &&
+      !data?.results?.error &&
+      ids.length > 0 &&
+      ids.every(id => id === result.signature)
+    ) {
+      return result.signature;
+    }
+  } catch {
+    // An ambiguous response must not trigger a fresh signature or fallback.
+  }
+  throw new AccountTxError(
+    'Solana submission is unconfirmed. Check transaction history before sending again.',
+    'broadcast_unknown',
+    result.signature,
+  );
+}
+
 export const handleSolanaRequest = async (
   method: string,
   params: any[],
@@ -906,6 +1154,7 @@ export const handleSolanaRequest = async (
   ADDRESS: string,
   KEEPKEY_WALLET: any,
   requireApproval: (networkId: string, requestInfo: any, chain: any, method: string, params: any) => Promise<any>,
+  fromSidePanel = false,
 ): Promise<any> => {
   const tag = TAG + ' | handleSolanaRequest | ';
   console.log(tag, 'method:', method);
@@ -913,13 +1162,18 @@ export const handleSolanaRequest = async (
   switch (method) {
     // ---- Connect ----
     case 'solana_connect': {
-      const address = await getSolanaAddress(0, true);
-      console.log(tag, 'Connected with address:', address);
-      return address;
+      return getSolanaAddress(0, true);
     }
 
     // ---- Disconnect ----
     case 'solana_disconnect': {
+      // A site can withdraw its own pending prompts. It cannot cancel a
+      // different site's approval or an already-submitted transaction.
+      const origin = requestInfo?.origin;
+      if (origin)
+        for (const [id, current] of activeOrders) {
+          if (current.origin === origin) cancelJupiterZOrder(id);
+        }
       cachedAddresses.clear();
       console.log(tag, 'Disconnected');
       return true;
@@ -968,35 +1222,98 @@ export const handleSolanaRequest = async (
       return signatureArray;
     }
 
-    // ---- Sign transaction ----
-    case 'solana_signTransaction': {
-      const txArray: number[] = params[0];
-      if (!txArray || !Array.isArray(txArray)) {
-        throw createProviderRpcError(4000, 'Invalid params: expected transaction as number[]');
-      }
-
-      const txBase64 = toBase64(txArray);
+    // Website orders stay on their original blockhash. For sign-only the
+    // website gets a partial wire and owns completion and execution.
+    case 'solana_signTransaction':
+    case 'solana_signAndSendTransaction': {
       const accountIndex = resolveSolanaAccountIndex(params, requestInfo);
-      const owner = await getSolanaAddress(accountIndex, true);
-      const txEvent = await withTxSummary(
-        await buildTxApprovalEvent(requestInfo, method, params, txBase64, owner),
-        txArray,
-        params,
+      const { event, txBase64, owner, order, checkSession, mark } = await buildTxApprovalEvent(
         requestInfo,
-      );
-      await requestUserApproval(txEvent, requestInfo, method, params, requireApproval);
-      const txSignResult = await signTransactionViaRest(
-        txBase64,
+        method,
+        params,
         accountIndex,
-        txEvent.clearSignReport,
-        requestInfo.id,
       );
+      const cancel = order ? new AbortController() : undefined;
+      const assertCurrent = () => {
+        checkSession();
+        if (cancel?.signal.aborted)
+          throw createProviderRpcError(4001, 'Signing cancelled.', undefined, 'user_rejected');
+      };
+      const checkMainnet = async () => {
+        if (order && (await assetContextStorage.get())?.networkId === SOLANA_DEVNET.networkId)
+          throw createProviderRpcError(4000, 'The network changed. Review a new quote.');
+        assertCurrent();
+      };
+      if (cancel) activeOrders.set(event.id, { controller: cancel, origin: requestInfo.origin });
+      try {
+        await requestUserApproval(
+          event,
+          requestInfo,
+          method,
+          params,
+          requireApproval,
+          cancel ? { signal: cancel.signal, onShown: () => mark('shown') } : undefined,
+        );
+        await checkMainnet();
+        mark('approved');
+        const result = await signTransactionViaRest(txBase64, accountIndex, owner, event, cancel?.signal);
+        assertCurrent();
+        mark('signature checked');
+        if (method === 'solana_signTransaction') {
+          const signedTxArray = fromBase64(result.serializedTx);
+          await checkMainnet();
+          signatureComplete(requestInfo.id);
+          mark('returned to site');
+          return signedTxArray;
+        }
 
-      // Return the fully signed transaction (vault replaces dummy sig at bytes 1-64)
-      const signedTxArray = fromBase64(txSignResult.serializedTx);
+        let txSignature: string;
+        if (order) {
+          const signature = extractFirstSignatureBase58(result.serializedTx);
+          if (!signature) throw createProviderRpcError(4000, 'Missing JupiterZ maker signature');
+          const key = await ensureQueryKey();
+          await checkMainnet();
+          activeOrders.delete(event.id);
+          mark('submission');
+          txSignature = await submitOnce({ ...result, signature }, key, order);
+          mark('provider acknowledged');
+          // Preserve the provider's acknowledgment across panel reloads.
+          await requestStorage
+            .updateEventById(event.id, { txid: txSignature, status: 'broadcasted' })
+            .catch(() => false);
+        } else {
+          txSignature = await broadcastTransaction(result.serializedTx);
+        }
 
-      signatureComplete(requestInfo.id);
-      return signedTxArray;
+        chrome.runtime
+          .sendMessage({
+            action: 'transaction_complete',
+            eventId: requestInfo.id,
+            txHash: txSignature,
+            explorerTxLink: 'https://solscan.io/tx/',
+            networkId: SOLANA_NETWORK_ID,
+          })
+          .catch(() => {});
+        return txSignature;
+      } catch (error) {
+        mark(error instanceof AccountTxError ? 'submission unknown' : 'stopped');
+        if (order && !(error instanceof AccountTxError)) {
+          if (Date.now() >= order.expiresAt || cancel?.signal.aborted) {
+            await requestStorage
+              .updateEventById(event.id, {
+                status: 'failed',
+                error: cancel?.signal.aborted
+                  ? 'Solana approval cancelled.'
+                  : 'JupiterZ order expired. Review a new quote.',
+              })
+              .catch(() => false);
+          }
+          assertCurrent();
+        }
+        throw error;
+      } finally {
+        if (cancel) activeOrders.delete(event.id);
+      }
     }
 
     // ---- Transfer (side-panel Send flow) ----
@@ -1018,13 +1335,20 @@ export const handleSolanaRequest = async (
         throw createProviderRpcError(4000, 'Invalid amount');
       }
       const isToken = String(payload.caip ?? '').includes('/token:');
-      // 1 SOL = 1_000_000_000 lamports. Round to avoid FP leftovers.
-      const lamports = BigInt(Math.round(amountFloat * 1e9));
+      const session = solanaSession;
+      const lamports = isToken ? BigInt(Math.round(amountFloat * 1e9)) : nativeLamports(amountSol);
+      const panelSol = fromSidePanel && payload.caip === SOLANA_NETWORK_ID + '/slip44:501';
+      if (panelSol) await assertMainnetSession(session);
+      const twoStep = panelSol && (await getSolanaTwoStepSupport());
+      if (twoStep && payload.memo)
+        throw createProviderRpcError(4000, 'Two-step SOL transfers do not support a memo yet');
       if (lamports <= 0n) throw createProviderRpcError(4000, 'Amount too small');
 
       // sender and signer MUST use the same account or the built tx won't
       // match the signature. Both derive from acctIdx.
       const acctIdx = typeof payload.accountIndex === 'number' ? payload.accountIndex : 0;
+      if (!Number.isInteger(acctIdx) || acctIdx < 0 || acctIdx > 0x7fffffff)
+        throw createProviderRpcError(4000, 'Invalid Solana account index');
       const sender = await getSolanaAddress(acctIdx, true);
       // Tokens are built by KeepKey Desktop (mint decimals, recipient token account). The form's amount is
       // sent as typed, including Max, which fills in the whole token balance.
@@ -1036,9 +1360,23 @@ export const handleSolanaRequest = async (
         ? build.signBody.raw_tx
         : toBase64(Array.from(buildSolanaTransferTx(sender, recipient, lamports, blockhash!)));
 
-      const reportResult = await getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner: sender })
-        .then(clearSignReport => ({ clearSignReport }))
-        .catch((e: any) => ({ clearSignReportError: e?.message || String(e) }));
+      const review = twoStep
+        ? await prepareTwoStepTransfer(
+            Uint8Array.from(fromBase64(txBase64)),
+            sender,
+            recipient,
+            lamports,
+            solanaAddressN(acctIdx),
+          )
+        : undefined;
+      const reportResult = review
+        ? { clearSignReport: review.clearSignReport }
+        : await getClearSignReport({ chain: 'solana', raw_tx: txBase64, owner: sender })
+            .then(clearSignReport => ({ clearSignReport }))
+            .catch((e: any) => ({ clearSignReportError: e?.message || String(e) }));
+      if ('clearSignReport' in reportResult) {
+        assertSolanaReportBytes(Uint8Array.from(fromBase64(txBase64)), reportResult.clearSignReport);
+      }
 
       if (!requestInfo.id) requestInfo.id = uuidv4();
       const event: any = {
@@ -1060,13 +1398,14 @@ export const handleSolanaRequest = async (
           to: recipient,
           amount: amountSol,
           lamports: lamports.toString(),
+          ...(review ? { solanaTwoStep: true } : {}),
           blockhash,
           txBase64,
         },
         // A token send is approved against the decode of the exact bytes Desktop built.
-        ...(build
+        ...(build || review
           ? {
-              summary: build.summary,
+              ...(build ? { summary: build.summary } : {}),
               solanaTx: summarizeSolanaTx(Uint8Array.from(fromBase64(txBase64)), sender),
             }
           : {}),
@@ -1085,8 +1424,20 @@ export const handleSolanaRequest = async (
         throw createProviderRpcError(4001, 'User denied transaction');
       }
 
-      const signResult = await signTransactionViaRest(txBase64, acctIdx, event.clearSignReport, requestInfo.id);
-      const txSignature = await broadcastTransaction(signResult.serializedTx);
+      let txSignature: string;
+      if (review) {
+        await assertMainnetSession(session);
+        const result = await review.sign();
+        await requestStorage.updateEventById(event.id, {
+          clearSignVerification: 'verified',
+          clearSignReport: result.clearSignReport,
+          originalFingerprint: review.clearSignReport.transactionFingerprint,
+        });
+        txSignature = await submitReviewedTransfer(result, session);
+      } else {
+        const signResult = await signTransactionViaRest(txBase64, acctIdx, sender, event);
+        txSignature = await broadcastTransaction(signResult.serializedTx);
+      }
 
       // Persist txid so the approval UI's success state can show it.
       try {
@@ -1107,51 +1458,6 @@ export const handleSolanaRequest = async (
           txHash: txSignature,
           explorerTxLink: 'https://solscan.io/tx/',
           networkId: SOLANA_NETWORK_ID,
-        })
-        .catch(() => {});
-
-      return txSignature;
-    }
-
-    // ---- Sign and send transaction ----
-    case 'solana_signAndSendTransaction': {
-      const sendTxArray: number[] = params[0];
-      if (!sendTxArray || !Array.isArray(sendTxArray)) {
-        throw createProviderRpcError(4000, 'Invalid params: expected transaction as number[]');
-      }
-
-      // Decode BEFORE approval: this path broadcasts immediately after signing,
-      // so an unreviewable screen here is the most expensive one in the wallet.
-      const sendBase64 = toBase64(sendTxArray);
-      const accountIndex = resolveSolanaAccountIndex(params, requestInfo);
-      const owner = await getSolanaAddress(accountIndex, true);
-      const sendEvent = await withTxSummary(
-        await buildTxApprovalEvent(requestInfo, method, params, sendBase64, owner),
-        sendTxArray,
-        params,
-        requestInfo,
-      );
-
-      await requestUserApproval(sendEvent, requestInfo, method, params, requireApproval);
-
-      // Sign via direct REST call
-      const signResult = await signTransactionViaRest(
-        sendBase64,
-        accountIndex,
-        sendEvent.clearSignReport,
-        requestInfo.id,
-      );
-
-      // Broadcast via Solana RPC (vault has no broadcast endpoint)
-      const txSignature = await broadcastTransaction(signResult.serializedTx);
-
-      chrome.runtime
-        .sendMessage({
-          action: 'transaction_complete',
-          eventId: requestInfo.id,
-          txHash: txSignature,
-          explorerTxLink: 'https://solscan.io/tx/',
-          networkId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
         })
         .catch(() => {});
 

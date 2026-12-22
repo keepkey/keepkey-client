@@ -1,4 +1,5 @@
-import { NetworkIdToChain, ChainToNetworkId, networkIdToIcon } from '@extension/shared';
+import { NetworkIdToChain, ChainToNetworkId, networkIdToIcon, parseAccountIndex } from '@extension/shared';
+import { addressForRow } from '../addressDisplay';
 import type { ChainFamily, NetworkItem, AccountItem, CustomEvmNetwork } from './headerTypes';
 import {
   KNOWN_EVM_CHAINS,
@@ -40,15 +41,6 @@ export function getIconUrl(chainSymbol: string, networkId?: string): string {
   const nid = (ChainToNetworkId as Record<string, string>)[chainSymbol];
   if (nid) return networkIdToIcon(nid);
   return '';
-}
-
-export function parseAccountIndex(note?: string, accountIndex?: number): number {
-  // Prefer explicit accountIndex (set during pubkey enrichment)
-  if (accountIndex !== undefined) return accountIndex;
-  // Fallback: parse from note field
-  if (!note) return 0;
-  const match = note.match(/account\s*(\d+)/i);
-  return match ? parseInt(match[1], 10) : 0;
 }
 
 /**
@@ -157,7 +149,7 @@ function buildEvmAccounts(pubkeys: any[], networkId: string, ethAccounts: number
   for (const idx of ethAccounts) {
     const pk = ethPubkeys.find(p => parseAccountIndex(p.note, p.accountIndex) === idx);
     if (!pk) continue;
-    const address = pk.address || pk.master || '';
+    const address = addressForRow(networkId, pk);
     items.push({
       key: `evm:account${idx}`,
       label: idx === 0 ? 'Account 0' : `Account ${idx}`,
@@ -205,7 +197,9 @@ function buildBtcAccounts(pubkeys: any[]): AccountItem[] {
     const isDefault = !defaultAssigned && pk.script_type === 'p2wpkh';
     if (isDefault) defaultAssigned = true;
 
-    const address = pk.address || pk.master || '';
+    // UTXO rows identify paths. Only detail and Receive have a worker-
+    // derived address to copy. Never put the master key in the header.
+    const address = addressForRow(BTC_NETWORK_ID, pk);
     items.push({
       // Key on note (unique per chainConfig path) so React doesn't
       // collapse two p2wpkh rows into one and so selectedAccountKey
@@ -241,7 +235,7 @@ function buildUtxoAccounts(pubkeys: any[], networkId: string): AccountItem[] {
     const repeats = pk.script_type ? (scriptTypeCounts.get(pk.script_type) || 0) > 1 : false;
     const label = repeats ? `${baseLabel} · Account ${accountIdx}` : baseLabel;
 
-    const address = pk.address || pk.master || '';
+    const address = addressForRow(networkId, pk);
     items.push({
       key: pk.note ? `utxo:${pk.note}` : `utxo:${pk.script_type || 'default'}`,
       label,
@@ -261,7 +255,7 @@ function buildUtxoAccounts(pubkeys: any[], networkId: string): AccountItem[] {
       items.push({
         key: 'utxo:default',
         label: NETWORK_DISPLAY_NAMES[networkId] || networkId,
-        address: pk.address || pk.master || '',
+        address: addressForRow(networkId, pk),
         pubkey: pk,
         isDefault: true,
       });
@@ -289,7 +283,7 @@ function buildMultiAccounts(pubkeys: any[], networkId: string): AccountItem[] {
       // selectedAccountKey can disambiguate them.
       key: pk.note ? `acct:${networkId}:${pk.note}` : `acct:${networkId}:${idx}`,
       label: idx === 0 ? baseLabel : `${baseLabel} · Account ${idx}`,
-      address: pk.address || pk.master || '',
+      address: addressForRow(networkId, pk),
       pubkey: pk,
       accountIndex: idx,
       note: pk.note,

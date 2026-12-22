@@ -8,6 +8,7 @@ import type { UiAsset, SwapHistoryRecord, SwapTrackingStatus } from './types';
 import { Icon, I } from './icons';
 import { PrimaryBtn, TokenGlyph, SwapEmblem, SwapTimeline, networkLabelFor } from './ui';
 import { swapTiming } from './swapTiming';
+import { RequestNotice } from '../approval/RequestIssue';
 
 const PROG: Record<SwapTrackingStatus, number> = {
   signing: 0.04,
@@ -24,7 +25,7 @@ const PROG: Record<SwapTrackingStatus, number> = {
 // Human-readable status line per tracking phase.
 const STATUS_LABEL: Record<SwapTrackingStatus, string> = {
   signing: 'Signing on device…',
-  pending: 'Broadcasting deposit…',
+  pending: 'Waiting for deposit confirmation…',
   confirming: 'Confirming deposit…',
   output_detected: 'Output detected on destination…',
   output_confirming: 'Confirming output…',
@@ -40,6 +41,18 @@ function agoLabel(checkedAt: number | null): string {
   if (s < 5) return 'just now';
   if (s < 60) return `${s}s ago`;
   return `${Math.floor(s / 60)}m ago`;
+}
+
+// A provider's refund reason may contain diagnostics or links. Keep the
+// confirmed outcome and summarize recognizable causes with local copy.
+function outcomeDetail(status: SwapHistoryRecord) {
+  const reason = typeof status.refundReason === 'string' ? status.refundReason : '';
+  if (/slippage|price limit|minimum output/i.test(reason)) return 'The rate moved outside the swap limits.';
+  if (/insufficient liquidity/i.test(reason)) return 'The provider had insufficient liquidity for this swap.';
+  if (/quote expired|expired quote/i.test(reason)) return 'The quote expired before the swap completed.';
+  return status.status === 'refunded'
+    ? 'Check your source account for the refund.'
+    : 'Check the deposit transaction in KeepKey Desktop.';
 }
 
 function CopyTransactionId({ txid, label, T }: { txid: string; label: string; T: SwapTheme }) {
@@ -90,11 +103,13 @@ export function SwapProgress({
   estimatedTime,
   submittedAt,
   statusError,
+  statusHint,
   checking,
   checkedAt,
   live,
   onRefresh,
   onNewSwap,
+  onHistory,
   onClose,
 }: {
   T: SwapTheme;
@@ -108,11 +123,13 @@ export function SwapProgress({
   estimatedTime?: number;
   submittedAt?: number;
   statusError?: string | null;
+  statusHint?: string;
   checking?: boolean;
   checkedAt?: number | null;
   live?: boolean;
   onRefresh?: () => void;
   onNewSwap: () => void;
+  onHistory?: () => void;
   onClose: () => void;
 }) {
   const st = status?.status;
@@ -139,13 +156,14 @@ export function SwapProgress({
     : done
       ? 'Swap Complete!'
       : 'Swap Submitted!';
-  const sub = failed
-    ? status?.refundReason || 'The swap did not complete.'
-    : done
-      ? 'Funds have arrived.'
-      : st
-        ? STATUS_LABEL[st]
-        : 'Submitted — waiting for the tracker to pick it up…';
+  const sub =
+    failed && status
+      ? outcomeDetail(status)
+      : done
+        ? 'Funds have arrived.'
+        : st
+          ? STATUS_LABEL[st]
+          : 'Submitted — waiting for the tracker to pick it up…';
   const subColor = failed ? T.bad : done ? T.good : T.warn;
 
   return (
@@ -189,6 +207,11 @@ export function SwapProgress({
       </div>
 
       {/* Live status / manual refresh */}
+      {!done && !failed && statusError && (
+        <div style={{ marginTop: 12 }}>
+          <RequestNotice context="status" error={statusError} />
+        </div>
+      )}
       {!done && !failed && onRefresh && (
         <div
           style={{
@@ -206,7 +229,7 @@ export function SwapProgress({
               width: 7,
               height: 7,
               borderRadius: '50%',
-              background: statusError ? T.warn : checking || live ? T.accent : T.good,
+              background: statusError || statusHint ? T.warn : checking || live ? T.accent : T.good,
               flexShrink: 0,
               animation: checking || live ? 'kk-pulse 1.2s infinite' : undefined,
             }}
@@ -214,7 +237,7 @@ export function SwapProgress({
           <span style={{ fontSize: 11, color: T.faint, flex: 1, minWidth: 0 }}>
             {checking
               ? 'Checking status…'
-              : statusError || `${live ? 'Live · ' : ''}Last checked ${agoLabel(checkedAt ?? null)}`}
+              : statusHint || `${live && !statusError ? 'Live · ' : ''}Last checked ${agoLabel(checkedAt ?? null)}`}
           </span>
           <button
             onClick={onRefresh}
@@ -378,9 +401,15 @@ export function SwapProgress({
       <div style={{ flex: 1, minHeight: 10 }} />
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        <PrimaryBtn T={T} ghost onClick={onNewSwap}>
-          New Swap
-        </PrimaryBtn>
+        {!done && !failed && onHistory ? (
+          <PrimaryBtn T={T} ghost onClick={onHistory}>
+            Swap history
+          </PrimaryBtn>
+        ) : (
+          <PrimaryBtn T={T} ghost onClick={onNewSwap}>
+            New Swap
+          </PrimaryBtn>
+        )}
         <PrimaryBtn T={T} onClick={onClose}>
           Close
         </PrimaryBtn>

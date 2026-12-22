@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import '@src/index.css';
 import { ChakraProvider, useColorMode } from '@chakra-ui/react';
 import { theme } from '@src/styles/theme';
+import { renderPanelToast } from './approval/panelToast';
 import SidePanel from '@src/SidePanel';
 import { installAgentUi } from '@src/agentUi';
 
@@ -23,7 +24,7 @@ function init() {
   }
   const root = createRoot(appContainer);
   root.render(
-    <ChakraProvider theme={theme}>
+    <ChakraProvider theme={theme} toastOptions={{ defaultOptions: { render: renderPanelToast } }}>
       <ForceDarkMode>
         <SidePanel />
       </ForceDarkMode>

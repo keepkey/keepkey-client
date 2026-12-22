@@ -1,5 +1,4 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import type { KeepKeySdk } from 'keepkey-vault-sdk';
 import type * as VaultSdk from 'keepkey-vault-sdk';
 vi.mock('./keepAlive', () => ({ withServiceWorkerKeepAlive: (operation: () => Promise<unknown>) => operation() }));
 
@@ -157,6 +156,275 @@ describe('locked Vault connection', () => {
     expect(wallet.getPubkeys()).toEqual([]);
     expect(wallet.isInitialized()).toBe(false);
     expect(wallet.getConnectionState()).toMatchObject({ vaultReachable: true, paired: true, deviceLocked: true });
+  });
+});
+
+describe('wallet isolation', () => {
+  const second = { ...pubkey, address: '0x0000000000000000000000000000000000000002' };
+  const dynamic = { note: 'Solana account 0', address: 'test-only', networks: ['solana:synthetic'] };
+
+  beforeEach(() => {
+    stores.clearPubkeys.mockResolvedValue(true);
+    stores.savePubkeys.mockResolvedValue(true);
+    batchStatus = 200;
+  });
+
+  it('checks the active device even when the features probe is locked', async () => {
+    const priorFetch = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async url =>
+      url.endsWith('/api/v2/devices/active') ? Response.json({ device_id: 'wallet-b' }) : priorFetch(url),
+    );
+    stores.loadPubkeys.mockResolvedValue({ pubkeys: [pubkey], deviceInfo: { deviceId: 'wallet-a' } });
+    client.post.mockRejectedValueOnce(Object.assign(new Error('Locked'), { status: 423 }));
+    batchStatus = 423;
+    const wallet = await import('./wallet');
+    await wallet.init();
+    expect(wallet.getDeviceId()).toBe('wallet-b');
+    expect(wallet.getPubkeys()).toEqual([]);
+    expect(wallet.isInitialized()).toBe(false);
+  });
+
+  it('never brings back stale stored keys when a purge fails and the device disappears', async () => {
+    const wallet = await import('./wallet');
+    stores.loadPubkeys.mockResolvedValue({ pubkeys: [pubkey], deviceInfo: { deviceId: 'wallet-a' } });
+    await wallet.init();
+    expect(wallet.isInitialized()).toBe(true);
+    stores.clearPubkeys.mockResolvedValueOnce(false);
+    await wallet.handleDeviceSwitch(null);
+    vi.spyOn(client, 'post').mockRejectedValueOnce(new Error('device absent'));
+    await wallet.init();
+    expect(wallet.isInitialized()).toBe(false);
+    expect(wallet.getPubkeys()).toEqual([]);
+    expect(wallet.getDeviceId()).toBeNull();
+  });
+
+  it('discards the previous chain keys before a reconnect batch is saved', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    await wallet.addPubkey(dynamic);
+    const invalidate = vi.fn(async () => {});
+    wallet.onWalletInvalidated(invalidate);
+    wallet.markVaultUnreachable();
+    vi.spyOn(client, 'post').mockResolvedValueOnce({ device_id: 'wallet-b' });
+    fetcher.mockImplementation(async url =>
+      url.endsWith('/api/pubkeys/batch') ? Response.json({ pubkeys: [second] }) : Response.json({}, { status: 404 }),
+    );
+    await wallet.refreshFromDevice();
+    expect(invalidate).toHaveBeenCalledOnce();
+    expect(wallet.getPubkeys().map(p => p.address)).toEqual([second.address]);
+    expect(stores.savePubkeys).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ address: second.address })],
+      expect.objectContaining({ deviceId: 'wallet-b' }),
+    );
+  });
+
+  it('invalidates dynamic keys when a passphrase changes the primary address on the same device', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    await wallet.addPubkey(dynamic);
+    fetcher.mockResolvedValueOnce(Response.json({ pubkeys: [second] }));
+    await wallet.refreshPubkeys();
+    expect(wallet.getPubkeys().map(p => p.address)).toEqual([second.address]);
+    expect(stores.clearPubkeys).toHaveBeenCalledOnce();
+  });
+
+  it.each([200, 409])('never restores old cache after an empty or changed batch (%s)', async status => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    await wallet.addPubkey(dynamic);
+    stores.loadPubkeys.mockResolvedValue({ pubkeys: [pubkey], deviceInfo: { deviceId: 'wallet-a' } });
+    fetcher.mockResolvedValueOnce(Response.json({ pubkeys: [] }, { status }));
+    await wallet.refreshPubkeys();
+    expect(wallet.getPubkeys()).toEqual([]);
+    expect(wallet.isInitialized()).toBe(false);
+    expect(stores.clearPubkeys).toHaveBeenCalledOnce();
+    expect(stores.saveApiKey).not.toHaveBeenCalled();
+  });
+
+  it('compares only the cached primary account, without unlocking or changing the view during a poll', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    await wallet.addPubkey(dynamic);
+    wallet.recordVaultHealth({ device_connected: true, device_locked: false });
+    fetcher.mockClear();
+    fetcher
+      .mockResolvedValueOnce(Response.json({ pubkeys: [{ ...pubkey, address: pubkey.address.toUpperCase() }] }))
+      .mockResolvedValueOnce(Response.json({ pubkeys: [second] }))
+      .mockResolvedValueOnce(Response.json({}, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ code: 'DEVICE_ACCESS_REQUIRED' }, { status: 423 }))
+      .mockResolvedValueOnce(Response.json({ error: 'locked' }, { status: 423 }))
+      .mockRejectedValueOnce(new Error('offline'));
+    for (const expected of [false, true, true, true, false, false]) {
+      await expect(wallet.cachedWalletChanged()).resolves.toBe(expected);
+    }
+    wallet.recordVaultHealth({ device_connected: true, device_locked: true });
+    await expect(wallet.cachedWalletChanged()).resolves.toBe(false);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+    for (const [url, options] of fetcher.mock.calls) {
+      expect(url).toMatch(/\/api\/pubkeys\/batch$/);
+      expect(options.headers['X-KeepKey-Device-Access']).toBe('cached');
+      expect(JSON.parse(options.body).paths).toEqual([
+        { note: pubkey.note, address_n: [1, 2, 3], networks: pubkey.networks, type: 'address' },
+      ]);
+    }
+    expect(stores.clearPubkeys).not.toHaveBeenCalled();
+    expect(wallet.getPubkeys()).toContainEqual(dynamic);
+  });
+
+  it('compares Bitcoin-only wallet xpubs case-sensitively on the original script path', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    const networks = ['bip122:000000000019d6689c085ae165831e93'];
+    const bitcoin = { networks, note: 'Bitcoin account 0', pubkey: 'xpubSynthetic' };
+    wallet.addPath({ ...wallet.getPaths()[0], networks, note: bitcoin.note, type: 'xpub', script_type: 'p2pkh' });
+    wallet.recordVaultHealth({ device_connected: true, device_locked: false });
+    fetcher
+      .mockResolvedValueOnce(Response.json({ pubkeys: [bitcoin] }))
+      .mockResolvedValueOnce(Response.json({ pubkeys: [bitcoin] }))
+      .mockResolvedValueOnce(Response.json({ pubkeys: [{ ...bitcoin, pubkey: 'xpubsynthetic' }] }));
+    await wallet.refreshPubkeys();
+    await expect(wallet.cachedWalletChanged()).resolves.toBe(false);
+    await expect(wallet.cachedWalletChanged()).resolves.toBe(true);
+    expect(JSON.parse(fetcher.mock.calls.at(-1)![1].body).paths).toMatchObject([
+      { note: bitcoin.note, script_type: 'p2pkh', type: 'xpub' },
+    ]);
+  });
+
+  it('ignores an old passive check completing after another switch', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    wallet.recordVaultHealth({ device_connected: true, device_locked: false });
+    fetcher.mockResolvedValueOnce(Response.json({ pubkeys: [second] }));
+    const pending = wallet.cachedWalletChanged();
+    await wallet.handleDeviceSwitch(null);
+    await expect(pending).resolves.toBe(false);
+  });
+
+  it('releases the old wallet and publishes new keys only after the active ID and readiness are rechecked', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    await wallet.addPubkey(dynamic);
+    wallet.addPath({ ...wallet.getPaths()[0], note: 'Added account', accountIndex: 3 });
+    const invalidate = vi.fn(async () => {});
+    wallet.onWalletInvalidated(invalidate);
+    fetcher.mockClear();
+    stores.loadPubkeys.mockClear();
+    stores.savePubkeys.mockClear();
+    fetcher.mockImplementation(async url => {
+      expect(wallet.getPubkeys()).toEqual([]);
+      expect(wallet.isInitialized()).toBe(false);
+      expect(stores.savePubkeys).not.toHaveBeenCalled();
+      expect(invalidate).toHaveBeenCalledOnce();
+      return url.endsWith('/api/v2/devices/active')
+        ? Response.json({ device_id: 'wallet-b', state: 'ready' })
+        : Response.json({ pubkeys: [second] });
+    });
+    await wallet.reloadActiveWallet();
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      '/api/v2/devices/active',
+      '/api/pubkeys/batch',
+      '/api/v2/devices/active',
+    ]);
+    const options = fetcher.mock.calls[1][1];
+    expect(options.headers['X-KeepKey-Device-Access']).toBe('foreground');
+    expect(JSON.parse(options.body).paths.map((path: { note: string }) => path.note)).toEqual([
+      pubkey.note,
+      'Added account',
+    ]);
+    expect(wallet.getDeviceId()).toBe('wallet-b');
+    expect(wallet.getPubkeys()).toEqual([second]);
+    expect(wallet.isInitialized()).toBe(true);
+    expect(wallet.getConnectionState()).toMatchObject({ deviceLocked: false, paired: true });
+    expect(stores.savePubkeys).toHaveBeenCalledWith([second], expect.objectContaining({ deviceId: 'wallet-b' }));
+    expect(stores.loadPubkeys).not.toHaveBeenCalled();
+    expect(stores.saveApiKey).not.toHaveBeenCalled();
+  });
+
+  it.each(['needs_pin', 'needs_passphrase', 'needs_init', 'disconnected', undefined])(
+    'requires a ready active wallet before requesting any foreground keys (%s)',
+    async status => {
+      const wallet = await import('./wallet');
+      await wallet.init();
+      fetcher.mockClear();
+      fetcher.mockResolvedValueOnce(
+        status === 'disconnected'
+          ? Response.json({}, { status: 404 })
+          : Response.json({ device_id: 'wallet-b', state: status }),
+      );
+      await expect(wallet.reloadActiveWallet()).rejects.toThrow();
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(wallet.isInitialized()).toBe(false);
+      expect(wallet.getPubkeys()).toEqual([]);
+      expect(wallet.getConnectionState().paired).toBe(true);
+    },
+  );
+
+  it.each(['switch', 'lock', 'empty', 'offline', 'session conflict', 'reset'])(
+    'keeps the wallet released if a foreground load fails (%s)',
+    async reason => {
+      const wallet = await import('./wallet');
+      await wallet.init();
+      stores.loadPubkeys.mockResolvedValue({ pubkeys: [pubkey], deviceInfo: { deviceId: 'wallet-a' } });
+      stores.savePubkeys.mockClear();
+      fetcher
+        .mockResolvedValueOnce(Response.json({ device_id: 'wallet-b', state: 'ready' }))
+        .mockImplementationOnce(async () => {
+          if (reason === 'reset') await wallet.beginStorageReset();
+          if (reason === 'offline') throw new Error('offline');
+          if (reason === 'session conflict') return Response.json({}, { status: 409 });
+          return Response.json({ pubkeys: reason === 'empty' ? [] : [second] });
+        })
+        .mockResolvedValueOnce(
+          Response.json({
+            device_id: reason === 'switch' ? 'wallet-c' : 'wallet-b',
+            state: reason === 'lock' ? 'needs_passphrase' : 'ready',
+          }),
+        );
+      await expect(wallet.reloadActiveWallet()).rejects.toThrow();
+      expect(wallet.isInitialized()).toBe(false);
+      expect(wallet.getPubkeys()).toEqual([]);
+      expect(stores.savePubkeys).not.toHaveBeenCalled();
+      expect(stores.saveApiKey).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ignores a late batch reply after a reset', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    let finish!: () => void;
+    const batch = new Promise<Response>(resolve => {
+      finish = () => resolve(Response.json({ pubkeys: [pubkey] }));
+    });
+    fetcher.mockReturnValueOnce(batch);
+    const pending = wallet.refreshPubkeys();
+    await vi.waitFor(() =>
+      expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/api/pubkeys/batch'))).toHaveLength(2),
+    );
+    await wallet.beginStorageReset();
+    finish();
+    await pending;
+    expect(wallet.getPubkeys()).toEqual([]);
+    expect(stores.savePubkeys).toHaveBeenCalledOnce();
+    expect(wallet.isInitialized()).toBe(false);
+  });
+
+  it('finishes already started writes before clearing the persisted wallet', async () => {
+    const wallet = await import('./wallet');
+    await wallet.init();
+    let finish!: () => void;
+    stores.savePubkeys.mockReturnValueOnce(
+      new Promise(resolve => {
+        finish = () => resolve(true);
+      }),
+    );
+    const write = wallet.addPubkey(dynamic);
+    await vi.waitFor(() => expect(stores.savePubkeys).toHaveBeenCalledTimes(2));
+    const purge = wallet.handleDeviceSwitch(null);
+    expect(wallet.getPubkeys()).toEqual([]);
+    expect(stores.clearPubkeys).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([purge, write]);
+    expect(stores.clearPubkeys).toHaveBeenCalledOnce();
   });
 });
 

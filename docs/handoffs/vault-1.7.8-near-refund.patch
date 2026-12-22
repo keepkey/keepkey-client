@@ -1,0 +1,104 @@
+diff --git a/projects/keepkey-vault/__tests__/near-intents-status.test.ts b/projects/keepkey-vault/__tests__/near-intents-status.test.ts
+index c47a84867b5e0c2a180ce16cab0feffbddfb72e7..fe3d11e6f896051ba550dc27e8b04b11ca16907a 100644
+--- a/projects/keepkey-vault/__tests__/near-intents-status.test.ts
++++ b/projects/keepkey-vault/__tests__/near-intents-status.test.ts
+@@ -37,3 +37,71 @@ describe('NEAR settlement proof', () => {
+   expect(classifyNearIntentsStatus(s,b).status).toBe('completed');b.swapDetails.originChainTxHashes[0].hash=s.txid.toLowerCase();expect(()=>classifyNearIntentsStatus(s,b)).toThrow()
+  })
+ })
++
++describe('NEAR native ETH to SOL refund in the destination hash list', () => {
++  const sol = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp/slip44:501'
++  const to = 'So11111111111111111111111111111111111111112'
++  const returned = '0x' + 'c'.repeat(64)
++  const payment = { ...swap, toCaip: sol, fromAmount: '0.0166', expectedOutput: '0.4', minimumOutput: '0.38',
++    trackingContext: { ...swap.trackingContext!, toAddress: to, nearIntents: {
++      ...swap.trackingContext!.nearIntents!, destinationAsset: 'nep141:sol.omft.near', destinationDecimals: 9, recipient: to,
++    } } }
++  function refund(): any {
++    return { status: 'REFUNDED', quoteResponse: {
++      quoteRequest: { ...status.quoteResponse.quoteRequest, destinationAsset: 'nep141:sol.omft.near', recipient: to, amount: '16600000000000000' },
++      quote: { depositAddress: deposit, amountIn: '16600000000000000', amountOut: '400000000', minAmountOut: '380000000' },
++    }, swapDetails: { originChainTxHashes: [{ hash: sourceHash }], destinationChainTxHashes: [{ hash: returned }],
++      depositedAmount: '16150110572293760', refundedAmount: '16150000000000000', amountOut: '0' } }
++  }
++  test('reports only the ETH return even when the original deposit fell short', () => {
++    const data = refund()
++    const result = classifyNearIntentsStatus(payment, data)
++    expect(result).toMatchObject({ status: 'refunded', refundTxid: returned })
++    expect(result.outboundTxid).toBeUndefined()
++    expect(result.receivedOutput).toBeUndefined()
++    delete data.swapDetails.amountOut
++    data.swapDetails.refundedAmount = data.swapDetails.depositedAmount
++    expect(classifyNearIntentsStatus(payment, data).refundTxid).toBe(returned)
++  })
++  test('rejects mixed, ambiguous, unbound or contradictory records', () => {
++    for (const change of [
++      (d: any) => { d.status = 'SUCCESS' },
++      (d: any) => { d.quoteResponse.quoteRequest.refundTo = deposit },
++      (d: any) => { d.quoteResponse.quoteRequest.recipient = sender },
++      (d: any) => { d.quoteResponse.quoteRequest.swapType = 'EXACT_OUTPUT' },
++      (d: any) => { d.quoteResponse.quoteRequest.depositMode = 'MEMO' },
++      (d: any) => { d.quoteResponse.quote.amountIn = d.swapDetails.depositedAmount },
++      (d: any) => { d.swapDetails.originChainTxHashes = [] },
++      (d: any) => { d.swapDetails.originChainTxHashes = [{ hash: returned }] },
++      (d: any) => { d.swapDetails.originChainTxHashes.push({ hash: '0x' + 'd'.repeat(64) }) },
++      (d: any) => { d.swapDetails.destinationChainTxHashes.push({ hash: 'A'.repeat(87) }) },
++      (d: any) => { d.swapDetails.destinationChainTxHashes.push({ hash: '0x' + 'd'.repeat(64) }) },
++      (d: any) => { d.swapDetails.destinationChainTxHashes[0].hash = sourceHash.toUpperCase() },
++      (d: any) => { d.swapDetails.destinationChainTxHashes[0].hash = '0x' + '0'.repeat(64) },
++      (d: any) => { d.swapDetails.destinationChainTxHashes[0].hash = 'A'.repeat(87) },
++      (d: any) => { d.swapDetails.destinationChainTxHashes[0].hash = 'invalid' },
++      (d: any) => { d.swapDetails.refundedAmount = '0' },
++      (d: any) => { d.swapDetails.refundedAmount = '16150110572293761' },
++      (d: any) => { delete d.swapDetails.depositedAmount },
++      (d: any) => { d.swapDetails.depositedAmount = '16600000000000001' },
++      (d: any) => { d.swapDetails.amountOut = '1' },
++    ]) {
++      const data = refund()
++      change(data)
++      expect(() => classifyNearIntentsStatus(payment, data)).toThrow()
++    }
++  })
++  test('does not extend the fallback to other assets or classify an ETH return as SOL success', () => {
++    const data: any = structuredClone(status)
++    data.status = 'REFUNDED'
++    data.swapDetails = refund().swapDetails
++    expect(() => classifyNearIntentsStatus(swap, data)).toThrow()
++    const success = refund()
++    success.status = 'SUCCESS'
++    Object.assign(success.swapDetails, { depositedAmount: '16600000000000000', amountOut: '400000000' })
++    delete success.swapDetails.refundedAmount
++    expect(() => classifyNearIntentsStatus(payment, success)).toThrow()
++    success.swapDetails.destinationChainTxHashes = [{ hash: 'A'.repeat(87) }]
++    expect(classifyNearIntentsStatus(payment, success).status).toBe('completed')
++  })
++})
+diff --git a/projects/keepkey-vault/src/shared/near-intents-status.ts b/projects/keepkey-vault/src/shared/near-intents-status.ts
+index f52d7f784a1ada591da41326ffaa17654c4860a0..4feb84a58b87e690f4f84d97db569311424a99b5 100644
+--- a/projects/keepkey-vault/src/shared/near-intents-status.ts
++++ b/projects/keepkey-vault/src/shared/near-intents-status.ts
+@@ -111,7 +111,22 @@ export function classifyNearIntentsStatus(swap: PendingSwap, data: any): NearInt
+     return { status: 'completed', outboundTxid: payout, receivedOutput: decimal(positive(details.amountOut), destinationDecimals), nearTxHash }
+   }
+   if (state === 'REFUNDED') {
+-    const refund = origins.find(hash => !sameHash(sourceCaip, hash, swap.txid))
++    let refund = origins.find(hash => !sameHash(sourceCaip, hash, swap.txid))
++    // A refunded native ETH → SOL order can put its Ethereum return in
++    // destinationChainTxHashes. Require exactly one raw entry on each side.
++    // Filtering by chain first would hide mixed payouts or duplicate deposits.
++    const returns = details.destinationChainTxHashes
++    if (sourceCaip === 'eip155:1/slip44:60' && destinationCaip === 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp/slip44:501'
++      && returns != null && (!Array.isArray(returns) || returns.length !== 0)) {
++      const candidate = returns[0]?.hash
++      const deposited = positive(details.depositedAmount)
++      if (!sourceKnown || !validHash(sourceCaip, swap.txid) || details.originChainTxHashes.length !== 1
++        || !Array.isArray(returns) || returns.length !== 1 || !validHash(sourceCaip, candidate)
++        || sameHash(sourceCaip, candidate, swap.txid) || !/^0x[0-9a-f]{40}$/i.test(sender) || /^0x0+$/i.test(sender)
++        || (details.amountOut != null && details.amountOut !== '0') || deposited > input
++        || positive(details.refundedAmount) > deposited) throw new Error('NEAR refund has conflicting ETH return evidence')
++      refund = candidate
++    }
+     if (!sourceKnown || !refund || positive(details.refundedAmount) <= 0n) throw new Error('NEAR refund lacks a bound deposit and source-chain refund payout')
+     return { status: 'refunded', refundTxid: refund, refundReason: details.refundReason || 'NEAR Intents returned the deposit', nearTxHash }
+   }

@@ -356,23 +356,8 @@ import { requestTimeoutFor } from './requestTimeouts';
       request: ({ method, params = [] }) => {
         return new Promise((resolve, reject) => {
           walletRequest(method, params, chain, (error, result) => {
-            if (error) {
-              console.log(
-                `[HANDOFF] dApp ← KeepKey (${chain}/${method}) REJECT\n  params=${JSON.stringify(params)}\n  error=`,
-                error,
-              );
-              reject(toProviderError(error, `${method} failed`));
-            } else {
-              const resultType = typeof result;
-              const resultPreview =
-                resultType === 'string'
-                  ? `len=${(result as string).length} value=${result}`
-                  : `value=${JSON.stringify(result)}`;
-              console.log(
-                `[HANDOFF] dApp ← KeepKey (${chain}/${method}) RESOLVE\n  params=${JSON.stringify(params)}\n  type=${resultType} ${resultPreview}`,
-              );
-              resolve(result);
-            }
+            if (error) reject(toProviderError(error, `${method} failed`));
+            else resolve(result);
           });
         });
       },
@@ -633,11 +618,15 @@ import { requestTimeoutFor } from './requestTimeouts';
     // Solana Wallet Standard registration (completely separate from Ethereum).
     // This is the modern discovery path and is always active — it relies
     // purely on the wallet-standard registry and never touches window.solana.
+    let solanaWallet: KeepKeySolanaWallet | undefined;
+    let solanaProvider: KeepKeySolanaProvider | undefined;
+    let bitcoinWallet: KeepKeyBitcoinWallet | undefined;
     try {
-      const solanaWallet = new KeepKeySolanaWallet(walletRequest);
+      solanaWallet = new KeepKeySolanaWallet(walletRequest);
       registerSolanaWallet(solanaWallet);
       // Bitcoin Wallet Standard (bitcoin:connect). The register helper is chain-agnostic.
-      registerSolanaWallet(new KeepKeyBitcoinWallet(walletRequest, solanaWallet.icon));
+      bitcoinWallet = new KeepKeyBitcoinWallet(walletRequest, solanaWallet.icon);
+      registerSolanaWallet(bitcoinWallet);
     } catch (_e) {
       // swallow; Solana registration is best-effort
     }
@@ -649,7 +638,7 @@ import { requestTimeoutFor } from './requestTimeouts';
     // dApps keep discovering KeepKey via the Wallet Standard registration above.
     if (masking.enablePhantomMasking) {
       try {
-        const solanaProvider = new KeepKeySolanaProvider(walletRequest);
+        solanaProvider = new KeepKeySolanaProvider(walletRequest);
         Object.defineProperty(kWindow, 'solana', {
           value: solanaProvider,
           writable: false,
@@ -665,8 +654,9 @@ import { requestTimeoutFor } from './requestTimeouts';
     // to be populated after `tronLink.request({method:'tron_requestAccounts'})`
     // resolves, so the provider is responsible for its own internal
     // connect state.
+    let tronProvider: KeepKeyTronProvider | undefined;
     try {
-      const tronProvider = new KeepKeyTronProvider(walletRequest);
+      tronProvider = new KeepKeyTronProvider(walletRequest);
       if (!(kWindow as any).tronLink) {
         Object.defineProperty(kWindow, 'tronLink', {
           value: tronProvider.tronLink,
@@ -700,10 +690,19 @@ import { requestTimeoutFor } from './requestTimeouts';
 
     // Handle chain changes and other events
     window.addEventListener('message', (event: MessageEvent) => {
+      if (event.source !== window) return;
       if (event.data?.type === 'CHAIN_CHANGED') {
         ethereum.emit('chainChanged', event.data.provider?.chainId);
       }
       if (event.data?.type === 'ACCOUNTS_CHANGED') {
+        // Only a full wallet reset disconnects the other chains. Never
+        // advertise replacement accounts before the site reconnects.
+        if (Array.isArray(event.data.accounts) && event.data.accounts.length === 0) {
+          solanaWallet?.resetAccounts();
+          solanaProvider?.resetAccounts();
+          bitcoinWallet?.resetAccounts();
+          tronProvider?.resetAccounts();
+        }
         if (ethereum._handleAccountsChanged) {
           ethereum._handleAccountsChanged(event.data.accounts || []);
         }

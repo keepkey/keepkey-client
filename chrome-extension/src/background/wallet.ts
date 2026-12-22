@@ -38,6 +38,66 @@ const state: WalletState = {
 
 const VAULT_BASE_URL = 'http://localhost:1646';
 
+let walletGeneration = 0;
+let clearingStorage = false;
+// Keep old storage out of this worker even if the browser fails a removal.
+let cacheInvalidated = false;
+let cacheWrites: Promise<unknown> = Promise.resolve();
+let onIdentityChange: (mismatch: boolean) => Promise<void> = async () => {};
+export function onWalletInvalidated(handler: typeof onIdentityChange) {
+  onIdentityChange = handler;
+}
+
+// Chrome storage writes can finish after an unplug. Queue the purge behind
+// writes already in progress, and refuse to start another old-session write.
+function persistPubkeys() {
+  const generation = walletGeneration;
+  const info = state.deviceInfo;
+  const keys = [...state.pubkeys];
+  if (!info || clearingStorage) return Promise.resolve(false);
+  const save = cacheWrites.then(async () => {
+    if (generation !== walletGeneration || clearingStorage) return false;
+    const saved = await pubkeyStorage.savePubkeys(keys, info);
+    if (saved && generation === walletGeneration) cacheInvalidated = false;
+    return saved;
+  });
+  cacheWrites = save.catch(() => false);
+  return save;
+}
+
+async function readCachedWallet() {
+  const generation = walletGeneration;
+  if (clearingStorage || cacheInvalidated || !(await pubkeyStorage.isCacheEnabled())) return null;
+  const cached = await pubkeyStorage.loadPubkeys();
+  return generation === walletGeneration && !cacheInvalidated ? cached : null;
+}
+
+/** Desktop's active device is an engine read, independent of cached features. */
+async function activeDevice(): Promise<{ id: string; state?: string } | null> {
+  const key = state.sdk?.getClient?.()?.getApiKey?.();
+  if (!key || clearingStorage) return null;
+  try {
+    const response = await fetch(VAULT_BASE_URL + '/api/v2/devices/active', {
+      headers: { Authorization: 'Bearer ' + key },
+      signal: AbortSignal.timeout(3000),
+      cache: 'no-store',
+    });
+    if (!response.ok) return null;
+    const { device_id: id, state: status } = await response.json();
+    return typeof id === 'string' && id && id !== 'unknown' ? { id, state: status } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function activeDeviceId(): Promise<string | null> {
+  return (await activeDevice())?.id ?? null;
+}
+
+function needsUnlock(status?: string): boolean {
+  return status === 'needs_pin' || status === 'needs_passphrase';
+}
+
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /**
@@ -191,9 +251,11 @@ function guardSdkRePair(sdk: any): boolean {
 }
 
 async function rePairIfKeyRejected(client: any): Promise<boolean> {
+  if (clearingStorage) return false;
   if ((await probeVaultAuth(client.getApiKey() || undefined)) !== 'invalid') return false;
   try {
     const key = await pairWithVault();
+    if (clearingStorage || state.sdk?.getClient() !== client) return false;
     client.setApiKey(key);
     await keepKeyApiKeyStorage.saveApiKey(key);
     state.paired = true;
@@ -211,10 +273,12 @@ async function rePairIfKeyRejected(client: any): Promise<boolean> {
  * unavailable until a later init succeeds against a reachable vault.
  */
 async function hydrateViewOnly(): Promise<void> {
+  const generation = walletGeneration;
   state.deviceConnected = false;
   if (state.paths.length === 0) state.paths = getDefaultPaths();
   try {
-    const cached = await pubkeyStorage.loadPubkeys();
+    const cached = await readCachedWallet();
+    if (generation !== walletGeneration) return;
     if (cached?.pubkeys?.length) {
       state.pubkeys = cached.pubkeys;
       if (cached.deviceInfo) {
@@ -239,26 +303,59 @@ async function hydrateViewOnly(): Promise<void> {
  */
 export async function probeDevice(): Promise<boolean> {
   const tag = TAG + ' | probeDevice | ';
-  if (!state.sdk) return false;
+  if (!state.sdk || clearingStorage) return false;
+  const generation = walletGeneration;
   try {
     // Short timeout: the vault queues this behind any pending device prompt,
     // and init blocks on it. On a miss we run view-only from cache and the
     // health poll upgrades later — far better than the SDK's 30s default.
-    const features = await state.sdk.getClient().post('/system/info/get-features', {}, PROBE_TIMEOUT_MS);
+    const [probe, device] = await Promise.all([
+      Promise.resolve()
+        .then(() => state.sdk.getClient().post('/system/info/get-features', {}, PROBE_TIMEOUT_MS))
+        .then(
+          features => ({ features }),
+          error => ({ error }),
+        ),
+      activeDevice(),
+    ]);
+    if (generation !== walletGeneration) return false;
+    const active = device?.id;
+    // A locked device can refuse get-features while the engine already knows
+    // its identity. Never hydrate a different device's cache in that window.
+    if ('error' in probe && !active) throw probe.error;
+    const features = 'features' in probe ? probe.features : {};
+    const id = features.device_id || features.deviceId;
+    if (active && id && id !== active) {
+      // A feature snapshot can briefly belong to the device just unplugged.
+      await handleDeviceSwitch(null);
+      return false;
+    }
+    const prior = getDeviceId();
+    if ((prior || state.pubkeys.length) && prior !== (active || id || null)) {
+      await handleDeviceSwitch(null);
+      if (generation + 1 !== walletGeneration) return false;
+    }
+    if (clearingStorage) return false;
     state.deviceInfo = {
       label: features.label || 'KeepKey',
       model: features.model || 'KeepKey',
-      deviceId: features.device_id || 'unknown',
+      deviceId: active || id || 'unknown',
       features,
     };
     state.deviceConnected = true;
     state.devicePresent = true;
     state.vaultReachable = true;
-    state.deviceLocked =
-      !!(features.pin_protection ?? features.pinProtection) && !(features.pin_cached ?? features.pinCached);
+    state.deviceLocked = device?.state
+      ? needsUnlock(device.state)
+      : 'error' in probe
+        ? isVaultLockedError(probe.error) || state.deviceLocked
+        : (!!(features.pin_protection ?? features.pinProtection) && !(features.pin_cached ?? features.pinCached)) ||
+          (!!(features.passphrase_protection ?? features.passphraseProtection) &&
+            !(features.passphrase_cached ?? features.passphraseCached));
     console.log(tag, 'Device present:', state.deviceInfo.label);
     return true;
   } catch (e) {
+    if (generation !== walletGeneration) return false;
     if (isVaultLockedError(e)) {
       state.vaultReachable = true;
       state.deviceLocked = true;
@@ -284,6 +381,7 @@ let pairDeclined = false;
 export const wasPairingDeclined = () => pairDeclined;
 
 export function init(): Promise<WalletState> {
+  if (clearingStorage) return Promise.reject(new Error('Wallet storage is being cleared.'));
   // Single-flight: collapse concurrent/rapid init calls into ONE SDK creation.
   // The boot timer, the 5s health-poll retry, and ON_START from the side panel
   // (Connect + refresh) all call onStart()→init() and can overlap. Without this
@@ -311,6 +409,7 @@ async function doInit(): Promise<WalletState> {
     // can auto-pair. This is what keeps a transient vault blip from turning into
     // a device approval prompt.
     const authStatus = await probeVaultAuth(savedApiKey);
+    if (clearingStorage) return state;
     if (authStatus === 'unreachable') {
       if (state.sdk && state.initialized) {
         console.warn(tag, 'Vault blip during re-init — keeping existing live state');
@@ -336,6 +435,7 @@ async function doInit(): Promise<WalletState> {
       // Pair ourselves with the stable clientId; the SDK then gets a valid key
       // and skips its own pairing. No device needed.
       keyForSdk = await pairWithVault();
+      if (clearingStorage) return state;
     }
 
     // Create SDK instance (pairs with vault on localhost:1646 only when keyForSdk
@@ -353,6 +453,7 @@ async function doInit(): Promise<WalletState> {
       if (/pairing (rejected|request timed out)/i.test((e as Error)?.message || String(e))) pairDeclined = true;
       throw e;
     }
+    if (clearingStorage) return state;
     pairDeclined = false;
 
     // Sign routes default to the SDK's 30s deadline; give them device time.
@@ -377,7 +478,7 @@ async function doInit(): Promise<WalletState> {
     const deviceReachable = await probeDevice();
     if (!deviceReachable) {
       try {
-        const cached = await pubkeyStorage.loadPubkeys();
+        const cached = await readCachedWallet();
         if (cached?.deviceInfo) {
           const di = cached.deviceInfo;
           state.deviceInfo = {
@@ -400,18 +501,19 @@ async function doInit(): Promise<WalletState> {
       // leave the pubkey cache pointing at a previously-connected device;
       // reusing it would surface the wrong addresses and stale balances.
       try {
-        const cached = await pubkeyStorage.loadPubkeys();
+        const cached = await readCachedWallet();
         const cachedId = cached?.deviceInfo?.deviceId;
         const currentId = state.deviceInfo?.deviceId;
-        if (cachedId && currentId && cachedId !== 'unknown' && cachedId !== currentId) {
-          console.warn(tag, `Device changed: cache=${cachedId} → probed=${currentId}. Invalidating cache.`);
-          await pubkeyStorage.clearPubkeys();
+        if (cached?.pubkeys?.length && (!currentId || currentId === 'unknown' || cachedId !== currentId)) {
+          await handleDeviceSwitch(state.deviceInfo);
+          state.deviceConnected = true;
         }
       } catch (e) {
         console.warn(tag, 'Cache validation failed:', (e as Error)?.message || e);
       }
     }
 
+    if (clearingStorage) return state;
     // Set up paths
     state.paths = getDefaultPaths();
 
@@ -440,9 +542,8 @@ async function doInit(): Promise<WalletState> {
 async function loadCachedPubkeys(): Promise<any[]> {
   const tag = TAG + ' | loadCachedPubkeys | ';
   try {
-    const cacheEnabled = await pubkeyStorage.isCacheEnabled();
-    if (!cacheEnabled) return [];
-    const cached = await pubkeyStorage.loadPubkeys();
+    const cached = await readCachedWallet();
+    if (state.deviceConnected && (!getDeviceId() || cached?.deviceInfo?.deviceId !== getDeviceId())) return [];
     if (cached?.pubkeys?.length) {
       console.log(tag, 'Loaded', cached.pubkeys.length, 'cached pubkeys');
       return cached.pubkeys;
@@ -453,13 +554,154 @@ async function loadCachedPubkeys(): Promise<any[]> {
   return [];
 }
 
-/**
- * Fetch pubkeys. Uses device if connected, falls back to cache otherwise.
- * Never throws on missing device — only throws if we have neither device nor cache.
- */
+interface BatchKey {
+  note: string;
+  networks: string[];
+  address?: string;
+  pubkey?: string;
+  accountIndex?: number;
+  scriptType?: string;
+  script_type?: string;
+}
+
+async function readPubkeyBatch(paths: PathConfig[], foreground: boolean): Promise<BatchKey[]> {
+  const request = paths.map(p => ({
+    address_n: p.addressNList,
+    script_type: p.script_type,
+    coin: p.symbol || undefined,
+    type: p.type,
+    networks: p.networks,
+    note: p.note,
+  }));
+  const result = await readFromVault<{ pubkeys: BatchKey[] }>(
+    state.sdk,
+    '/api/pubkeys/batch',
+    { paths: request },
+    foreground,
+  );
+  if (!Array.isArray(result?.pubkeys)) return [];
+  const rows = result.pubkeys.filter(pk => pk?.address || pk?.pubkey);
+  for (const pk of rows) {
+    // Vault returns the configured note but can omit the account index.
+    const index = paths.find(p => p.note === pk.note)?.accountIndex;
+    if (pk.accountIndex === undefined && index !== undefined) pk.accountIndex = index;
+  }
+  return normalizePubkeyRows(rows);
+}
+
+function accountKey(keys: BatchKey[], path: PathConfig): string | undefined {
+  const row = keys.find(pk => pk.note === path.note && path.networks.some(n => pk.networks?.includes(n)));
+  const key = path.type === 'address' ? row?.address : row?.pubkey;
+  if (typeof key !== 'string' || !key) return;
+  return path.type === 'address' ? key.toLowerCase() : key;
+}
+
+// A passphrase change can keep the hardware ID. Compare like-for-like on a
+// trusted account path, preferring ETH, with a Bitcoin-only firmware fallback.
+function walletIdentity(keys: BatchKey[]) {
+  const primaryEth = state.paths.find(
+    p => (p.networks.includes('eip155:*') || p.networks.includes('eip155:1')) && (p.accountIndex ?? 0) === 0,
+  );
+  const paths = state.paths.filter(p => p.networks.includes('bip122:000000000019d6689c085ae165831e93'));
+  if (primaryEth) paths.unshift(primaryEth);
+  for (const path of paths) {
+    const key = accountKey(keys, path);
+    if (key) return { path, key };
+  }
+  return undefined;
+}
+
+/** A new address must belong to the wallet already shown in the panel.
+ * The hardware ID alone cannot distinguish passphrase wallets. */
+export async function isActiveWalletReady(): Promise<boolean> {
+  const generation = walletGeneration;
+  const identity = walletIdentity(state.pubkeys);
+  if (!identity || clearingStorage || !isInitialized() || !state.deviceConnected || state.deviceLocked) return false;
+  const device = await activeDevice();
+  if (!device || device.state !== 'ready' || device.id !== getDeviceId() || generation !== walletGeneration)
+    return false;
+  const rows = await readPubkeyBatch([identity.path], false);
+  return generation === walletGeneration && !clearingStorage && accountKey(rows, identity.path) === identity.key;
+}
+
+/** Passive poll. A cache miss on an unlocked device means the old wallet
+ * cannot be verified. Never request foreground access from this check. */
+export async function cachedWalletChanged(): Promise<boolean> {
+  if (clearingStorage || !isInitialized() || !state.devicePresent || state.deviceLocked) return false;
+  const identity = walletIdentity(state.pubkeys);
+  if (!identity) return false;
+  const generation = walletGeneration;
+  try {
+    const rows = await readPubkeyBatch([identity.path], false);
+    return generation === walletGeneration && accountKey(rows, identity.path) !== identity.key;
+  } catch (error) {
+    if (generation !== walletGeneration) return false;
+    const failure = error as { status?: number; code?: string } | null;
+    return (
+      failure?.status === 409 ||
+      (isVaultLockedError(error) &&
+        failure?.code === 'DEVICE_ACCESS_REQUIRED' &&
+        state.devicePresent &&
+        !state.deviceLocked)
+    );
+  }
+}
+
+/** An explicit wallet switch releases the old view first. Only publish the
+ * new keys once Vault confirms the same ready device on both sides of the
+ * foreground read. No cache fallback, pairing change or wallet selection. */
+export async function reloadActiveWallet(): Promise<void> {
+  if (clearingStorage) throw new Error('Wallet storage is being cleared.');
+  const generation = walletGeneration + 1;
+  const assertCurrent = () => {
+    if (generation !== walletGeneration || clearingStorage) throw new Error('Wallet changed. Please try again.');
+  };
+  const requireReady = async () => {
+    const device = await activeDevice();
+    assertCurrent();
+    state.devicePresent = !!device;
+    state.deviceLocked = needsUnlock(device?.state);
+    if (!device) throw new Error('No active KeepKey found. Connect your device in Vault and try again.');
+    state.vaultReachable = true;
+    if (state.deviceLocked) throw new Error('Unlock your KeepKey in Vault and try again.');
+    if (device.state !== 'ready') throw new Error('Wait for your KeepKey to be ready in Vault and try again.');
+    return device.id;
+  };
+  await handleDeviceSwitch(null);
+  assertCurrent();
+  if (!state.sdk || !state.paired) throw new Error('Reconnect the extension to KeepKey Vault and try again.');
+  const deviceId = await requireReady();
+  assertCurrent();
+  const rows = await readPubkeyBatch([...state.paths], true).catch(error => {
+    assertCurrent();
+    if (isVaultLockedError(error)) {
+      state.deviceLocked = true;
+      throw new Error('Unlock your KeepKey in Vault and try again.');
+    }
+    if (error?.status === 409) throw new Error('Wallet changed. Please try again.');
+    throw new Error('Could not load this wallet from Vault. Check your connection and try again.');
+  });
+  assertCurrent();
+  const currentId = await requireReady();
+  assertCurrent();
+  if (currentId !== deviceId) throw new Error('KeepKey changed while loading. Please try again.');
+  if (!walletIdentity(rows)) throw new Error('Vault returned no usable wallet accounts. Please try again.');
+  state.deviceInfo = { label: 'KeepKey', model: 'KeepKey', deviceId };
+  state.pubkeys = rows;
+  state.deviceConnected = true;
+  state.initialized = true;
+  await persistPubkeys();
+  assertCurrent();
+}
+
+/** Fetch pubkeys, allowing watch-only data during an outage. Never fall
+ * back to cached keys when Vault reports an empty or changed wallet. */
 async function fetchPubkeys(foreground = false): Promise<void> {
+  if (clearingStorage) return;
+  const generation = walletGeneration;
   const tag = TAG + ' | fetchPubkeys | ';
   const cachedPubkeys = normalizePubkeyRows(await loadCachedPubkeys()); // caches written before the fix lack script_type
+  if (generation !== walletGeneration) return;
 
   // No device: use cache directly, no device call
   if (!state.deviceConnected && !foreground) {
@@ -473,53 +715,52 @@ async function fetchPubkeys(foreground = false): Promise<void> {
     return;
   }
 
-  // Device connected: query it
-  const batchPaths = state.paths.map(p => ({
-    address_n: p.addressNList,
-    script_type: p.script_type,
-    coin: p.symbol || undefined,
-    type: p.type as 'xpub' | 'address',
-    networks: p.networks,
-    note: p.note,
-  }));
-
   try {
-    console.log(tag, 'Requesting', batchPaths.length, 'pubkeys from device...');
-    const result = await readFromVault(state.sdk, '/api/pubkeys/batch', { paths: batchPaths }, foreground);
-    console.log(tag, 'Got', result.pubkeys?.length, 'pubkeys from Vault');
-
-    if (result.pubkeys && result.pubkeys.length > 0) {
-      // Enrich pubkeys with accountIndex from path configs (SDK may strip unknown fields)
-      for (const pk of result.pubkeys) {
-        if (pk.accountIndex !== undefined) continue; // already set
-        const matchingPath = state.paths.find(p => p.note === pk.note);
-        if (matchingPath?.accountIndex !== undefined) {
-          pk.accountIndex = matchingPath.accountIndex;
-        }
+    const rows = await readPubkeyBatch([...state.paths], foreground);
+    if (generation !== walletGeneration) return;
+    if (rows.length) {
+      const identity = walletIdentity(state.pubkeys) ?? walletIdentity(cachedPubkeys);
+      if (identity && accountKey(rows, identity.path) !== identity.key) {
+        await handleDeviceSwitch(state.deviceInfo);
+        if (clearingStorage || walletGeneration !== generation + 1) return;
+        state.deviceConnected = true;
       }
-      // Preserve dynamically-added pubkeys (e.g. Solana) that aren't part of the batch
+      // Preserve dynamically-added pubkeys only within the same wallet.
       const batchNotes = new Set(state.paths.map(p => p.note));
-      const dynamicPubkeys = state.pubkeys.filter(pk => !batchNotes.has(pk.note));
-      state.pubkeys = [...normalizePubkeyRows(result.pubkeys), ...dynamicPubkeys];
+      const dynamicPubkeys = identity ? state.pubkeys.filter(pk => !batchNotes.has(pk.note)) : [];
+      state.pubkeys = [...rows, ...dynamicPubkeys];
 
       // Save to cache
       if (state.deviceInfo) {
         try {
-          await pubkeyStorage.savePubkeys(state.pubkeys, state.deviceInfo);
+          await persistPubkeys();
           console.log(tag, 'Cached', state.pubkeys.length, 'pubkeys');
         } catch (e) {
           console.warn(tag, 'Failed to cache pubkeys:', e);
         }
       }
-    } else if (cachedPubkeys.length > 0) {
-      console.log(tag, 'Device returned empty — using cached pubkeys');
-      state.pubkeys = cachedPubkeys;
+    } else {
+      await handleDeviceSwitch(null);
     }
   } catch (e) {
+    if (generation !== walletGeneration) return;
+    const failure = e as { status?: number; code?: string } | null;
+    if (failure?.status === 409) {
+      await handleDeviceSwitch(null);
+      if (foreground) throw new Error('Wallet changed. Please try again.');
+      return;
+    }
     if (isVaultLockedError(e)) {
       state.vaultReachable = true;
-      state.deviceLocked = true;
-      state.pubkeys = cachedPubkeys;
+      const cacheMiss = failure?.code === 'DEVICE_ACCESS_REQUIRED';
+      if (!cacheMiss) state.deviceLocked = true;
+      // A cold Vault on a ready device cannot vouch for a local portfolio.
+      // Ask for a deliberate foreground load instead of presenting old keys.
+      if (cacheMiss && !state.deviceLocked && (cachedPubkeys.length || state.pubkeys.length)) {
+        await handleDeviceSwitch(state.deviceInfo);
+        if (clearingStorage || generation + 1 !== walletGeneration) return;
+        state.deviceConnected = true;
+      } else state.pubkeys = cachedPubkeys;
       if (foreground) throw e;
       return; // A cache miss while locked is still an online, paired Vault.
     }
@@ -639,7 +880,7 @@ export async function removePathByNote(note: string): Promise<void> {
   );
   if (state.deviceInfo) {
     try {
-      await pubkeyStorage.savePubkeys(state.pubkeys, state.deviceInfo);
+      await persistPubkeys();
     } catch (e) {
       console.warn(tag, 'Failed to persist pubkeys after removal:', e);
     }
@@ -652,6 +893,7 @@ export async function removePathByNote(note: string): Promise<void> {
  * Replaces any existing entry with the same `note`.
  */
 export async function addPubkey(pubkey: any): Promise<void> {
+  if (clearingStorage) return;
   const tag = TAG + ' | addPubkey | ';
   // Dedupe by note
   const existingIdx = state.pubkeys.findIndex(pk => pk.note === pubkey.note);
@@ -663,7 +905,7 @@ export async function addPubkey(pubkey: any): Promise<void> {
 
   if (state.deviceInfo) {
     try {
-      await pubkeyStorage.savePubkeys(state.pubkeys, state.deviceInfo);
+      await persistPubkeys();
       console.log(tag, 'Persisted pubkey:', pubkey.note);
     } catch (e) {
       console.warn(tag, 'Failed to persist pubkey:', e);
@@ -756,9 +998,11 @@ export function getDeviceId(): string | null {
  * info (passed in by the caller) so UI can show the new label
  * immediately without waiting for the re-fetch to finish.
  */
-export async function handleDeviceSwitch(newDeviceInfo: WalletState['deviceInfo']): Promise<void> {
+export async function handleDeviceSwitch(newDeviceInfo: WalletState['deviceInfo'], mismatch = false): Promise<void> {
   const tag = TAG + ' | handleDeviceSwitch | ';
   console.warn(tag, 'Device switch detected — clearing caches');
+  ++walletGeneration;
+  cacheInvalidated = true;
   state.pubkeys = [];
   // Derivation choices belong to the extension's account settings, not a seed.
   // Preserve selected account indices while discarding every derived value.
@@ -766,11 +1010,22 @@ export async function handleDeviceSwitch(newDeviceInfo: WalletState['deviceInfo'
   state.deviceInfo = newDeviceInfo;
   state.deviceConnected = false;
   state.initialized = false;
-  try {
-    await pubkeyStorage.clearPubkeys();
-  } catch (e) {
-    console.warn(tag, 'Failed to clear pubkey storage:', e);
-  }
+  const purge = cacheWrites.then(() => pubkeyStorage.clearPubkeys());
+  cacheWrites = purge.catch(() => false);
+  await Promise.all([purge, onIdentityChange(mismatch)]);
+}
+
+/** Fence late SDK, derivation and cache results before the explicit Settings reset. */
+export async function beginStorageReset() {
+  clearingStorage = true;
+  state.sdk = null;
+  state.paired = false;
+  state.paths = [];
+  await handleDeviceSwitch(null);
+}
+
+export function allowStorageResetRetry() {
+  clearingStorage = false;
 }
 
 /**

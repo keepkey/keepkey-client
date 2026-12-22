@@ -19,6 +19,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { ChainToNetworkId, caipToNetworkId, networkIdToIcon } from '../chainConfig';
 import * as wallet from '../wallet';
 import { evmSigningFields, normalizeEvmRequest, verifySignedEvmTransaction } from './evmApproval';
+import { assertOriginalSupported, chooseAllowance, unlimitedApproval, verifyRevisedAllowance } from './evmAllowance';
 import { ethereumAccountPath, signEthereumMessage } from '../evmIdentity';
 import { buildFeeWarning, getFeeFloor, getPriorityFeeFloor, type FeeChoice, type FeeWarning } from './feeFloors';
 import { openSidePanel, setApprovalBadge } from '../popup';
@@ -43,43 +44,16 @@ import { isRevertError, revertCardMessage, revertReason } from '@extension/share
 const TAG = ' | ethereumHandler | ';
 const DOMAIN_WHITE_LIST = [];
 
-const HARDENED = 0x80000000;
-
-/**
- * Derive the addressNList for the currently selected ETH account.
- * Looks up the pubkey matching ADDRESS to find its account index.
- * Uses explicit accountIndex field (set during path enrichment), with note regex as fallback.
- * Falls back to account 0 path if not found.
- */
-const getAddressNListForAddress = (address: string): number[] => {
-  const DEFAULT_PATH = [HARDENED + 44, HARDENED + 60, HARDENED + 0, 0, 0];
-  if (!address) return DEFAULT_PATH;
-
-  const allPubkeys = wallet.getPubkeys();
-  const normalizedAddr = address.toLowerCase();
-  const match = allPubkeys.find(
-    (pk: any) =>
-      (pk.networks?.includes('eip155:1') || pk.networks?.includes('eip155:*')) &&
-      (pk.address?.toLowerCase() === normalizedAddr || pk.master?.toLowerCase() === normalizedAddr),
-  );
-
-  if (!match) return DEFAULT_PATH;
-
-  // Prefer explicit accountIndex (set during pubkey enrichment in wallet.ts)
-  let accountIndex: number;
-  if (match.accountIndex !== undefined) {
-    accountIndex = match.accountIndex;
-  } else {
-    // Fallback: parse from note field
-    const accountMatch = match.note?.match(/account\s*(\d+)/i);
-    accountIndex = accountMatch ? parseInt(accountMatch[1], 10) : 0;
-  }
-
-  if (accountIndex === 0) {
-    return [HARDENED + 44, HARDENED + 60, HARDENED + 0, 0, 0];
-  }
-  return [HARDENED + 44, HARDENED + 60, HARDENED + accountIndex, 0, 0];
-};
+// The account and its path must still be present on this wallet at signing.
+// In particular, never substitute the new device's account 0 for a missing key.
+function currentAccountPath(address: string, getActiveAddress: () => string, expectedPath?: number[]): number[] {
+  if (!address || getActiveAddress().toLowerCase() !== address.toLowerCase())
+    throw createProviderRpcError(4100, 'KeepKey signing account changed since approval');
+  const path = ethereumAccountPath(wallet.getPubkeys(), address, true);
+  if (expectedPath && expectedPath.join() !== path.join())
+    throw createProviderRpcError(4100, 'KeepKey signing account changed since approval');
+  return path;
+}
 
 interface ChainInfo {
   chainId: string;
@@ -379,10 +353,6 @@ const handleEthGetTransactionCount = async (params: any) => {
 };
 
 const handleEthSendRawTransaction = async (params: any) => {
-  // Decode-friendly handoff log — captures the dApp-supplied raw tx
-  // (already signed externally) BEFORE we relay it to the RPC. Paste
-  // params[0] into an EVM tx decoder to inspect its contents.
-  console.log(`[HANDOFF] dApp → BEX (eth_sendRawTransaction) rawTx=${params[0]}`);
   // Route through the failover-aware helper so raw signed tx submissions
   // get the same RPC iteration / last-resort fallback / already-known
   // handling as eth_sendTransaction. expectedFrom is unknown (the dApp
@@ -768,8 +738,8 @@ const handleSigningMethods = async (
   getActiveAddress: () => string,
 ) => {
   const tag = TAG + ` | handleSigningMethods | `;
+  const path = currentAccountPath(ADDRESS, getActiveAddress);
   console.log(tag, 'method:', method);
-  console.log(tag, 'params:', params);
   const currentProvider = await web3ProviderStorage.getWeb3Provider();
   console.log(tag, 'currentProvider:', currentProvider);
 
@@ -846,6 +816,11 @@ const handleSigningMethods = async (
   if (method.startsWith('eth_signTypedData')) {
     const extracted = extractTypedData(params);
     if (!extracted.ok) throw createProviderRpcError(extracted.code, extracted.message);
+    // v3/v4 commonly pass [address, payload], older clients reverse them.
+    // A site may retry with its previous wallet's address after a reconnect.
+    const signer = params.find((p: unknown) => typeof p === 'string' && /^0x[\da-f]{40}$/i.test(p));
+    if (signer && signer.toLowerCase() !== ADDRESS?.toLowerCase())
+      throw createProviderRpcError(4100, 'KeepKey signing account changed. Reconnect and try again.');
     const activeChainId = parseChainId(currentProvider?.chainId);
     const summary = summarizeTypedData(extracted.typedData, { activeChainId, nowSec: Date.now() / 1000 });
     const meta = await resolveTokenMeta(permitTokenAddresses(summary), summary.chainId, activeChainId);
@@ -885,6 +860,14 @@ const handleSigningMethods = async (
     });
   }
 
+  const allowanceReview =
+    isTransaction && !revertWarning
+      ? await unlimitedApproval(evmSigningFields(unsignedTx), clearSignReport, async token => {
+          const chainId = parseChainId(currentProvider?.chainId);
+          const metadata = await resolveTokenMeta([token], String(unsignedTx.chainId), chainId);
+          return metadata[token];
+        })
+      : undefined;
   const event = {
     id: requestInfo.id,
     networkId,
@@ -905,6 +888,7 @@ const handleSigningMethods = async (
     typedDataSummary, // null except eth_signTypedData*; the card renders it
     clearSignReport,
     clearSignReportError,
+    allowanceReview,
     revertWarning, // set when the chain says this tx would revert (gas estimate)
     siwe, // null unless a personal_sign/eth_sign message is a Sign-In with Ethereum
     type: method,
@@ -913,6 +897,7 @@ const handleSigningMethods = async (
     timestamp: new Date().toISOString(),
   };
   const approve = async () => {
+    currentAccountPath(ADDRESS, getActiveAddress, path);
     // @ts-expect-error addEvent is untyped on the storage wrapper
     if (!(await requestStorage.addEvent(event))) throw Error('Failed to create event!');
     const result = await requireApproval(networkId, requestInfo, 'ethereum', method, event.request[0]);
@@ -921,7 +906,8 @@ const handleSigningMethods = async (
 
   if (!isTransaction) {
     await approve();
-    return processApprovedEvent(method, params, KEEPKEY_WALLET, ADDRESS, requestInfo.id);
+    currentAccountPath(ADDRESS, getActiveAddress, path);
+    return processApprovedEvent(method, params, KEEPKEY_WALLET, ADDRESS, requestInfo.id, path, getActiveAddress);
   }
   if (revertWarning) {
     await approve();
@@ -929,10 +915,9 @@ const handleSigningMethods = async (
   }
 
   // Keep the approved fields and fingerprint in this request's closure across
-  // asynchronous UI and device calls. Storage supplies only the user's fee choice.
+  // asynchronous UI and device calls. Storage supplies the user's choices, never replacement calldata.
   let fields = evmSigningFields(unsignedTx);
   let fingerprint = clearSignReport?.transactionFingerprint;
-  const path = ethereumAccountPath(wallet.getPubkeys(), fields.from, true);
   const checkCard = async () => {
     if (event.clearSignReport?.protectionLevel === 'P0')
       throw createProviderRpcError(4000, 'Vault blocked this transaction');
@@ -940,6 +925,9 @@ const handleSigningMethods = async (
     if (
       !stored?.unsignedTx?.from ||
       stored.clearSignReport?.transactionFingerprint !== fingerprint ||
+      (event.allowanceReview &&
+        Object.entries(event.allowanceReview).some(([key, value]) => stored.allowanceReview?.[key] !== value)) ||
+      (event.allowanceReview?.stage === 'review' && stored.allowanceChoice !== undefined) ||
       JSON.stringify(
         evmSigningFields(normalizeEvmRequest(stored.unsignedTx, fields.from, stored.unsignedTx.chainId)),
       ) !== JSON.stringify(fields)
@@ -950,6 +938,9 @@ const handleSigningMethods = async (
   };
   await approve();
   const stored = await checkCard();
+  const allowance = allowanceReview ? chooseAllowance(fields, allowanceReview, stored.allowanceChoice) : undefined;
+  const changes: { data?: string; maxFeePerGas?: string; maxPriorityFeePerGas?: string } = {};
+  if (allowance && allowance.data !== fields.data) changes.data = allowance.data;
   if (feeWarning) {
     const choice: FeeChoice | undefined = stored.feeChoice;
     if (!choice || !['custom', 'suggested', 'dapp'].includes(choice.source))
@@ -957,46 +948,41 @@ const handleSigningMethods = async (
     if (choice.source === 'custom' && (!choice.customMaxFeePerGas || !choice.customMaxPriorityFeePerGas))
       throw createProviderRpcError(4000, 'Incomplete custom transaction fee');
     if (choice.source !== 'dapp') {
-      const updated = normalizeEvmRequest(
-        {
-          ...fields,
-          maxFeePerGas: choice.source === 'suggested' ? feeWarning.suggestedMaxFeePerGas : choice.customMaxFeePerGas,
-          maxPriorityFeePerGas:
-            choice.source === 'suggested'
-              ? feeWarning.suggestedMaxPriorityFeePerGas
-              : choice.customMaxPriorityFeePerGas,
-        },
-        fields.from,
-        fields.chainId,
-      );
-      const revised = evmSigningFields(updated);
-      if (JSON.stringify(revised) !== JSON.stringify(fields)) {
-        // Changed fees describe a new transaction. Review its report and card
-        // under a fresh decision id before the device can receive the request.
-        const report = await getClearSignReport({ chain: 'evm', ...revised });
-        await requestStorage.removeEventById(event.id);
-        event.id = requestInfo.id = uuidv4();
-        event.unsignedTx = updated;
-        event.request = [updated];
-        event.clearSignReport = report;
-        event.clearSignReportError = undefined;
-        event.feeWarning = null;
-        fields = revised;
-        fingerprint = report.transactionFingerprint;
-        await approve();
-        await checkCard();
-      }
+      changes.maxFeePerGas =
+        choice.source === 'suggested' ? feeWarning.suggestedMaxFeePerGas : choice.customMaxFeePerGas;
+      changes.maxPriorityFeePerGas =
+        choice.source === 'suggested' ? feeWarning.suggestedMaxPriorityFeePerGas : choice.customMaxPriorityFeePerGas;
+    }
+  }
+  if (Object.keys(changes).length) {
+    const updated = normalizeEvmRequest({ ...fields, ...changes }, fields.from, fields.chainId);
+    const revised = evmSigningFields(updated);
+    if (JSON.stringify(revised) !== JSON.stringify(fields)) {
+      // A changed limit or fee needs a fresh report, decision id and explicit review.
+      currentAccountPath(fields.from, getActiveAddress, path);
+      assertDappChainMatchesProvider(fields.chainId, await web3ProviderStorage.getWeb3Provider());
+      const report = await getClearSignReport({ chain: 'evm', ...revised });
+      if (allowance) verifyRevisedAllowance(revised, report, fingerprint, allowance.review);
+      await requestStorage.removeEventById(event.id);
+      event.id = requestInfo.id = uuidv4();
+      event.unsignedTx = updated;
+      event.request = [updated];
+      event.clearSignReport = report;
+      event.clearSignReportError = undefined;
+      event.feeWarning = null;
+      event.allowanceReview = allowance?.review;
+      fields = revised;
+      fingerprint = report.transactionFingerprint;
+      await approve();
+      await checkCard();
     }
   }
   const current = await web3ProviderStorage.getWeb3Provider();
   assertDappChainMatchesProvider(fields.chainId, current);
-  if (
-    getActiveAddress().toLowerCase() !== fields.from.toLowerCase() ||
-    path.join() !== ethereumAccountPath(wallet.getPubkeys(), fields.from, true).join()
-  ) {
-    throw createProviderRpcError(4100, 'KeepKey signing account changed since approval');
-  }
+  currentAccountPath(fields.from, getActiveAddress, path);
+  assertOriginalSupported(fields, allowance?.review);
   const signed = await signTransaction(fields, path, requestInfo.id, fingerprint);
+  currentAccountPath(fields.from, getActiveAddress, path);
   if (method === 'eth_signTransaction') {
     signatureComplete(requestInfo.id);
     return signed;
@@ -1082,10 +1068,10 @@ const handleTransfer = async (
   ADDRESS: any,
   KEEPKEY_WALLET: any,
   requireApproval: any,
+  getActiveAddress: () => string,
 ) => {
   const tag = TAG + ' | handleTransfer | ';
   console.log(tag, 'method: transfer');
-  console.log(tag, 'params:', params);
   console.log(tag, 'requestInfo:', requestInfo);
 
   const currentProviderCtx = await web3ProviderStorage.getWeb3Provider();
@@ -1156,7 +1142,7 @@ const handleTransfer = async (
   }
   Object.assign(unsignedTx, await walletChosenFees(chainId, tag + ' transfer'));
 
-  console.log(tag, 'unsignedTx:', unsignedTx);
+  const path = currentAccountPath(ADDRESS, getActiveAddress);
   requestInfo.unsignedTx = unsignedTx;
   await requestStorage.updateEventById(requestInfo.id, requestInfo);
 
@@ -1198,22 +1184,21 @@ const handleTransfer = async (
   if (!response) throw Error('Failed to load event for signing!');
 
   if (result.success && response.unsignedTx) {
-    console.log(tag, 'FINAL: unsignedTx: ', response.unsignedTx);
-
     // The approval can sit open for minutes; if the provider was switched
     // meanwhile, broadcast would go to another chain's RPCs. Re-check first.
     assertProviderMatchesCaip(params[0]?.caip, await web3ProviderStorage.getWeb3Provider());
 
     // Sign using vault SDK directly
     const fields = evmSigningFields(normalizeEvmRequest(response.unsignedTx, ADDRESS, chainId));
-    const signedTx = await signTransaction(fields, getAddressNListForAddress(ADDRESS), requestInfo.id);
-    console.log(tag, 'signedTx:', signedTx);
+    currentAccountPath(fields.from, getActiveAddress, path);
+    const signedTx = await signTransaction(fields, path, requestInfo.id);
 
     // Update storage with signed transaction
     requestInfo.signedTx = signedTx;
     await requestStorage.updateEventById(requestInfo.id, requestInfo);
 
     // Broadcast the transaction
+    currentAccountPath(fields.from, getActiveAddress, path);
     const txid = await broadcastTransaction(signedTx, response.unsignedTx?.from);
     console.log(tag, 'txid:', txid);
 
@@ -1354,7 +1339,7 @@ export const handleEthereumRequest = async (
       );
 
     case 'transfer':
-      return await handleTransfer(params, requestInfo, ADDRESS, KEEPKEY_WALLET, requireApproval);
+      return await handleTransfer(params, requestInfo, ADDRESS, KEEPKEY_WALLET, requireApproval, getActiveAddress);
 
     case 'eth_getEncryptionPublicKey':
       throw createProviderRpcError(4200, 'Method eth_getEncryptionPublicKey not supported');
@@ -1372,10 +1357,17 @@ export const handleEthereumRequest = async (
 
 // Helper functions for processing approvals and signing
 
-const processApprovedEvent = async (method: string, params: any, KEEPKEY_WALLET: any, ADDRESS: string, id: string) => {
+const processApprovedEvent = async (
+  method: string,
+  params: any,
+  KEEPKEY_WALLET: any,
+  ADDRESS: string,
+  id: string,
+  path: number[],
+  getActiveAddress: () => string,
+) => {
   try {
     console.log(TAG, 'processApprovedEvent method:', method);
-    console.log(TAG, 'processApprovedEvent params:', params);
 
     let result;
     switch (method) {
@@ -1392,14 +1384,13 @@ const processApprovedEvent = async (method: string, params: any, KEEPKEY_WALLET:
       case 'eth_signTypedData':
       case 'eth_signTypedData_v3':
       case 'eth_signTypedData_v4':
-        result = await signTypedData(params, KEEPKEY_WALLET, ADDRESS, id);
+        result = await signTypedData(params, ADDRESS, id, path, getActiveAddress);
         break;
       default:
         console.error(TAG, `Unsupported event type: ${method}`);
         throw createProviderRpcError(4200, `Method ${method} not supported`);
     }
 
-    console.log(TAG, `Returning result for method ${method}:`, result);
     return result;
   } catch (error) {
     console.error(TAG, 'Error processing approved event:', error);
@@ -1410,9 +1401,6 @@ const processApprovedEvent = async (method: string, params: any, KEEPKEY_WALLET:
 const signMessage = async (message: any, KEEPKEY_WALLET: any, ADDRESS: string, eventId?: string) => {
   const tag = TAG + ' [signMessage] ';
   try {
-    console.log(tag, '**** message: ', message);
-    console.log(tag, '**** ADDRESS: ', ADDRESS);
-
     const sdk = wallet.getSdk();
     const signatureHex = await signEthereumMessage(sdk, wallet.getPubkeys(), ADDRESS, message);
 
@@ -1465,23 +1453,19 @@ const signTransaction = async (
       clearSignVerification: fingerprint ? 'verified' : 'unverified',
       ...(output?.clearSignReport ? { clearSignReport: output.clearSignReport } : {}),
     });
-    console.log(`${tag} Transaction output: `, output);
-
-    // Decode-friendly handoff log. Paste `serialized` into any EVM tx
-    // decoder (e.g. https://flightwallet.github.io/decode-eth-tx/) to
-    // diff against the dApp's expectations. Also logs the structured
-    // input so the unsigned tx is recoverable without RLP-parsing.
-    console.log(
-      `[HANDOFF] vault → BEX (eth_signTransaction)\n  input=${JSON.stringify(input)}\n  serialized=${output.serialized}\n  r=${output.r} s=${output.s} v=${output.v}`,
-    );
-
     return output.serialized;
   } catch (e) {
     console.error(`${tag} Error: `, e);
     if ((e as ProviderRpcError)?.kind === 'reverted') throw e;
 
     // Extract meaningful error message
-    const errorMessage = (e as any)?.message || JSON.stringify(e);
+    const errorMessage = String((e as any)?.message || JSON.stringify(e));
+    if (/^0x095ea7b30{24}[a-f0-9]{40}f{64}$/.test(fields.data) && /Ethereum amount too large/i.test(errorMessage)) {
+      throw createProviderRpcError(
+        4000,
+        'KeepKey could not display the unlimited allowance. Nothing was signed. Request the approval again and choose a spending limit.',
+      );
+    }
 
     // Transform device-specific errors to user-friendly messages
     if (errorMessage.includes('unrecognized address')) {
@@ -1501,7 +1485,13 @@ const signTransaction = async (
   }
 };
 
-const signTypedData = async (params: any, KEEPKEY_WALLET: any, ADDRESS: string, eventId?: string) => {
+const signTypedData = async (
+  params: any,
+  ADDRESS: string,
+  eventId: string,
+  path: number[],
+  getActiveAddress: () => string,
+) => {
   const tag = ' | signTypedData | ';
   // The same extractor the approval summary used, so the device signs the
   // payload the user was shown. Outside the try: its errors are already
@@ -1509,35 +1499,27 @@ const signTypedData = async (params: any, KEEPKEY_WALLET: any, ADDRESS: string, 
   const extracted = extractTypedData(params);
   if (!extracted.ok) throw createProviderRpcError(extracted.code, extracted.message);
   try {
-    console.log(tag, '**** params: ', params);
     const { domain, types, message, primaryType } = extracted.typedData;
     const HDWalletPayload = {
       address: ADDRESS,
-      addressNList: getAddressNListForAddress(ADDRESS),
+      addressNList: path,
       typedData: { domain, types, message, primaryType },
     };
-    console.log(tag, '**** HDWalletPayload: ', HDWalletPayload);
-    console.log(tag, '**** HDWalletPayload: ', JSON.stringify(HDWalletPayload));
-    const sdk = wallet.getSdk();
     const signedMessage = await wallet.signViaVault('/eth/sign-typed-data', HDWalletPayload);
-    console.log('[HANDOFF] vault → BEX (eth_signTypedData_v4 raw):', JSON.stringify(signedMessage));
+    currentAccountPath(ADDRESS, getActiveAddress, path);
+    if (signedMessage?.address && signedMessage.address.toLowerCase() !== ADDRESS.toLowerCase())
+      throw createProviderRpcError(4100, 'KeepKey returned a signature from a different account.');
 
     // EIP-1193: eth_signTypedData_v4 must return hex signature string, not object.
     // Vault SDK returns { address, signature } — extract just the signature.
     const signatureHex = signedMessage?.signature || signedMessage;
-    const sigType = typeof signatureHex;
-    const sigLen = sigType === 'string' ? signatureHex.length : 'n/a';
-    console.log(
-      `[HANDOFF] BEX → dApp (eth_signTypedData_v4 final): type=${sigType} len=${sigLen} value=${signatureHex}`,
-    );
-
     // Notify popup that signature is complete
     signatureComplete(eventId, { signature: signatureHex });
 
     return signatureHex;
   } catch (e) {
     console.error(`${tag} Error: `, e);
-    if ((e as ProviderRpcError)?.kind === 'reverted') throw e;
+    if ((e as ProviderRpcError)?.code === 4100 || (e as ProviderRpcError)?.kind === 'reverted') throw e;
 
     // Extract meaningful error message
     const errorMessage = (e as any)?.message || JSON.stringify(e);
@@ -1836,16 +1818,12 @@ const broadcastTransaction = async (signedTx: string, expectedFrom?: string) => 
   const errors: { url: string; error: string }[] = [];
   for (const url of availableRpcs) {
     try {
-      console.log(`[HANDOFF] BEX → RPC (broadcast attempt) url=${url} signedTx=${signedTx}`);
       // 4s per HTTP attempt + no internal throttle retries: ensures a
       // 429/dead URL doesn't stall the failover loop. ethers' default
       // FetchRequest retries 429/5xx with exponential backoff for ~30s,
       // which is exactly the lag this loop is meant to eliminate.
       const provider = makeStaticProvider(url, networkId || chainIdRaw, { timeoutMs: 4000 });
       const txResponse = await provider.broadcastTransaction(signedTx);
-      console.log(
-        `[HANDOFF] RPC → BEX (broadcast success) hash=${txResponse?.hash} url=${url} from=${txResponse?.from} nonce=${txResponse?.nonce}`,
-      );
       // Two-stage drop check: 8s catches "never landed in mempool" cases;
       // 45s catches "landed briefly then evicted". Fire-and-forget; do
       // not block the dApp response. Bind to the URL that ACCEPTED the
@@ -1914,8 +1892,6 @@ const broadcastTransaction = async (signedTx: string, expectedFrom?: string) => 
 const sendApprovedTransaction = async (signedTx: string, from: string, id: string, currentProvider: any) => {
   const tag = ' | sendTransaction | ';
   try {
-    console.log(tag, 'signedTx:', signedTx);
-
     const txHash = await broadcastTransaction(signedTx, from);
     console.log(tag, 'txHash:', txHash);
 

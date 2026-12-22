@@ -1,6 +1,6 @@
 {
   "name": "chrome-extension",
-  "version": "0.0.42",
+  "version": "0.0.43",
   "description": "chrome extension - core settings",
   "type": "module",
   "scripts": {
@@ -20,6 +20,7 @@
   "dependencies": {
     "@extension/shared": "workspace:*",
     "@extension/storage": "workspace:*",
+    "@noble/curves": "1.9.7",
     "@noble/hashes": "^1.5.0",
     "@scure/base": "^2.4.0",
     "@scure/bip32": "^1.5.0",

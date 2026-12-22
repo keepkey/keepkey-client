@@ -131,9 +131,14 @@ export const availableChainsByWallet: Record<string, string[]> = {
 // ---- FIRMWARE_GATED_CHAINS ----
 // Chains that need a minimum KeepKey firmware. The add-blockchain picker shows
 // these as locked (toggle disabled) with the required version when the device
-// is below it. Keyed by networkId (no slip44 suffix). Hive shipped in 7.15.0.
+// is below it. Match Vault's native-chain minimums, not the separate gates
+// for message signing. Older firmware can still have a Zcash balance.
 export const FIRMWARE_GATED_CHAINS: Record<string, { major: number; minor: number; patch: number; label: string }> = {
-  'hive:beeab0de': { major: 7, minor: 15, patch: 0, label: '7.15.0' },
+  [ChainToNetworkId.SOL]: { major: 7, minor: 14, patch: 0, label: '7.14.0' },
+  [ChainToNetworkId.TRX]: { major: 7, minor: 14, patch: 0, label: '7.14.0' },
+  [ChainToNetworkId.TON]: { major: 7, minor: 14, patch: 0, label: '7.14.0' },
+  [ChainToNetworkId.HIVE]: { major: 7, minor: 15, patch: 0, label: '7.15.0' },
+  [ChainToNetworkId.ZEC]: { major: 7, minor: 17, patch: 0, label: '7.17.0' },
 };
 
 // ---- getChainEnumValue (replaces @pioneer-platform/pioneer-caip's version) ----

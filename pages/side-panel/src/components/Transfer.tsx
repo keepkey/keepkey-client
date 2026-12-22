@@ -26,7 +26,9 @@ import {
 } from '@chakra-ui/react';
 import { CloseIcon } from '@chakra-ui/icons';
 import { AssetIcon } from './AssetIcon';
-import React, { useCallback, useEffect, useState } from 'react';
+import { matchesSelection, type AssetSelection } from './addressDisplay';
+import { RequestNotice } from '../approval/RequestIssue';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { NetworkIdToChain, COIN_MAP_LONG } from '@extension/shared';
 //@ts-ignore
 
@@ -38,14 +40,29 @@ const convertToHex = (amountInEther: string) => {
   return '0x' + amountInWei.toString(16);
 };
 
-export function Transfer(): JSX.Element {
+interface TransferAsset extends AssetSelection {
+  name: string;
+  symbol: string;
+  balance?: string;
+  balances?: { balance: string }[];
+}
+
+export function Transfer({ expectedAsset }: { expectedAsset: AssetSelection }): JSX.Element {
   const toast = useToast();
+  // Once an approval has replaced the form, its outcome card owns errors.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [inputAmount, setInputAmount] = useState('');
   const [inputAmountUsd, setInputAmountUsd] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [memo, setMemo] = useState('');
-  const [assetContext, setAssetContext] = useState<any>({});
+  const [assetContext, setAssetContext] = useState<TransferAsset | null>();
   const [recipient, setRecipient] = useState('');
   const [avatarUrl, setAvatarUrl] = useState('');
   const [priceUsd, setPriceUsd] = useState<number | null>(null);
@@ -85,7 +102,13 @@ export function Transfer(): JSX.Element {
   }, [assetContext]);
 
   useEffect(() => {
+    let current = true;
     chrome.runtime.sendMessage({ type: 'GET_ASSET_CONTEXT' }, response => {
+      if (!current) return;
+      if (chrome.runtime.lastError || !matchesSelection(expectedAsset, response?.assets)) {
+        setAssetContext(null);
+        return;
+      }
       setAssetContext(response.assets);
       if (response?.assets.icon) setAvatarUrl(response.assets.icon);
       if (response?.assets.priceUsd) setPriceUsd(response.assets.priceUsd);
@@ -110,7 +133,10 @@ export function Transfer(): JSX.Element {
         setTokenStandard(standard);
       }
     });
-  }, []);
+    return () => {
+      current = false;
+    };
+  }, [expectedAsset]);
 
   const setMaxAmount = () => {
     const tag = TAG + ' | setMaxAmount | ';
@@ -166,16 +192,22 @@ export function Transfer(): JSX.Element {
     }
   };
 
+  const showSendIssue = useCallback(
+    (error: unknown) => {
+      if (!mounted.current) return;
+      toast({
+        id: 'send-issue',
+        duration: null,
+        render: ({ onClose }) => <RequestNotice context="send" error={error} onClose={onClose} />,
+      });
+    },
+    [toast],
+  );
+
   const handleSend = useCallback(async () => {
     try {
       if (!inputAmount || !recipient) {
-        toast({
-          title: 'Validation Error',
-          description: 'You must input both amount and recipient to send!',
-          status: 'error',
-          duration: 5000,
-          isClosable: true,
-        });
+        showSendIssue('Missing transfer details');
         return;
       }
 
@@ -232,6 +264,10 @@ export function Transfer(): JSX.Element {
       };
 
       chrome.runtime.sendMessage({ type: 'WALLET_REQUEST', requestInfo }, response => {
+        if (chrome.runtime.lastError || !response) {
+          showSendIssue('Confirmation unknown');
+          return;
+        }
         if (response.txHash) {
           // The approval card's TxidPage plays the success moment for this tx.
           toast({
@@ -242,28 +278,21 @@ export function Transfer(): JSX.Element {
             isClosable: true,
           });
         } else if (response.error) {
-          toast({
-            title: 'Transaction Error',
-            description: response.error,
-            status: 'error',
-            duration: 5000,
-            isClosable: true,
-          });
+          showSendIssue(response.error);
         }
       });
     } catch (error) {
-      toast({
-        title: 'Error',
-        description: error instanceof Error ? error.message : String(error),
-        status: 'error',
-        duration: 5000,
-        isClosable: true,
-      });
+      showSendIssue(error);
     } finally {
       setIsSubmitting(false);
       onClose();
     }
-  }, [inputAmount, recipient, memo, isMax, assetContext, toast]);
+  }, [inputAmount, recipient, memo, isMax, assetContext, toast, showSendIssue, onClose]);
+
+  if (assetContext === undefined) return <Text role="status">Loading account…</Text>;
+  if (!matchesSelection(expectedAsset, assetContext)) {
+    return <Text role="alert">Account unavailable. Go back and select the asset again.</Text>;
+  }
 
   return (
     <>

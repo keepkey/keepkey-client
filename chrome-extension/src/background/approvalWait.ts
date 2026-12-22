@@ -16,33 +16,42 @@ import { APPROVAL_QUEUE_TIMEOUT_MS, APPROVAL_TIMEOUT_MS } from '../injected/requ
 export function waitForApprovalDecision(
   eventId: string,
   opts: {
+    deadline?: number;
+    signal?: AbortSignal;
+    onShown?: () => void;
     onReady?: (decide: (success: boolean) => void) => void;
     onSettle?: () => void;
     log?: (...args: any[]) => void;
   } = {},
-): Promise<{ success: boolean }> {
+): Promise<{ success: boolean; timedOut?: boolean }> {
   const log = opts.log ?? (() => {});
   return new Promise(resolve => {
     let settled = false;
     let shown = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const finish = (success: boolean) => {
+    const finish = (success: boolean, timedOut = false) => {
       if (settled) return;
       settled = true;
       chrome.runtime.onMessage.removeListener(listener);
+      opts.signal?.removeEventListener('abort', abort);
       if (timer != null) clearTimeout(timer);
       opts.onSettle?.();
-      resolve({ success });
+      if (timedOut || (opts.deadline !== undefined && Date.now() >= opts.deadline))
+        resolve({ success: false, timedOut: true });
+      else resolve({ success });
     };
 
     const arm = (ms: number, reason: string) => {
       if (timer != null) clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (settled) return;
-        log(`Approval timed out (${reason}), rejecting for event:`, eventId);
-        finish(false);
-      }, ms);
+      timer = setTimeout(
+        () => {
+          if (settled) return;
+          log(`Approval timed out (${reason}), rejecting for event:`, eventId);
+          finish(false, opts.deadline !== undefined);
+        },
+        opts.deadline === undefined ? ms : Math.max(0, Math.min(ms, opts.deadline - Date.now())),
+      );
     };
 
     const listener = (message: any) => {
@@ -50,6 +59,7 @@ export function waitForApprovalDecision(
       if (message?.action === 'approval_shown' && message?.eventId === eventId) {
         if (shown) return;
         shown = true;
+        opts.onShown?.();
         arm(APPROVAL_TIMEOUT_MS, 'not answered after being shown');
         return;
       }
@@ -59,6 +69,9 @@ export function waitForApprovalDecision(
       }
     };
 
+    const abort = () => finish(false);
+    if (opts.signal?.aborted) return abort();
+    opts.signal?.addEventListener('abort', abort, { once: true });
     chrome.runtime.onMessage.addListener(listener);
     arm(APPROVAL_QUEUE_TIMEOUT_MS, 'never shown');
     opts.onReady?.(finish);

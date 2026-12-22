@@ -1,5 +1,5 @@
 // Minimal ambient typing for `qrcode` (no @types/qrcode installed). Covers
-// the `toDataURL` overloads used in components/Receive.tsx.
+// the QR on Receive and its monochrome device preview.
 declare module 'qrcode' {
   interface QRCodeToDataURLOptions {
     margin?: number;
@@ -16,6 +16,7 @@ declare module 'qrcode' {
   ): void;
   function toDataURL(text: string, callback: (error: Error | null | undefined, url: string) => void): void;
 
-  const _default: { toDataURL: typeof toDataURL };
+  function create(text: string): { modules: { size: number; get(row: number, column: number): number } };
+  const _default: { toDataURL: typeof toDataURL; create: typeof create };
   export default _default;
 }

@@ -7,6 +7,8 @@
  */
 
 import type { ChainType } from './types';
+import { assertSolanaSignedWire } from '../background/chains/solanaSignedWire';
+import { checkOrderDeadline, readJupiterZOrder } from '../background/chains/solana-jupiterz';
 import { toProviderError } from './provider-error';
 
 // ---------- Base58 (inline, no external dep) ----------
@@ -59,7 +61,7 @@ export class KeepKeySolanaWallet {
   ) => void;
 
   #accounts: WalletAccount[] = [];
-  #cachedAddress: string | null = null;
+  #session = 0;
   readonly #listeners = new Set<ChangeListener>();
 
   // Wallet Standard required fields
@@ -83,35 +85,14 @@ export class KeepKeySolanaWallet {
   readonly features = {
     'standard:connect': {
       version: '1.0.0' as const,
-      connect: async () => {
-        // If already connected, just return
-        if (this.#accounts.length > 0) {
-          return { accounts: this.#accounts };
-        }
-        // Enumerate every derived account so the dApp can pick among them.
-        // Fall back to a single-account connect (cached/vault) if enumeration
-        // is unavailable (older background, device offline).
-        let list: { address: string }[] | null = await this.#rpc('solana_getAccounts', []).catch(() => null);
-        if (!Array.isArray(list) || list.length === 0) {
-          const address = this.#cachedAddress || (await this.#rpc('solana_connect', []));
-          list = address ? [{ address }] : [];
-        }
-        this.#setAccounts(list);
-        return { accounts: this.#accounts };
-      },
+      connect: () => this.#connect(),
     },
 
     'standard:disconnect': {
       version: '1.0.0' as const,
       disconnect: async () => {
+        this.resetAccounts();
         await this.#rpc('solana_disconnect', []).catch(() => {});
-        this.#accounts = [];
-        try {
-          localStorage.removeItem('keepkey-solana');
-        } catch {
-          /* ignore */
-        }
-        this.#emitChange();
       },
     },
 
@@ -130,12 +111,15 @@ export class KeepKeySolanaWallet {
     'solana:signMessage': {
       version: '1.0.0' as const,
       signMessage: async (...inputs: { message: Uint8Array; account: WalletAccount }[]) => {
+        const session = this.#session;
         const outputs: { signedMessage: Uint8Array; signature: Uint8Array }[] = [];
         for (const { message, account } of inputs) {
+          const address = this.#connectedAddress(account);
           const sigArray: number[] = await this.#rpc('solana_signMessage', [
             Array.from(message),
-            { accountAddress: account?.address },
+            { accountAddress: address },
           ]);
+          this.#checkSession(session);
           outputs.push({
             signedMessage: message,
             signature: new Uint8Array(sigArray),
@@ -149,16 +133,27 @@ export class KeepKeySolanaWallet {
       version: '1.0.0' as const,
       supportedTransactionVersions: ['legacy', 0] as const,
       signTransaction: async (...inputs: { transaction: Uint8Array; account: WalletAccount; chain?: string }[]) => {
+        const session = this.#session;
         const outputs: { signedTransaction: Uint8Array }[] = [];
-        for (const { transaction, account } of inputs) {
+        const batch = inputs.map(({ transaction, account, chain }) => {
+          const bytes = Uint8Array.from(transaction);
+          return { bytes, address: this.#connectedAddress(account), chain, order: readJupiterZOrder(bytes) };
+        });
+        const checkBatch = () => {
+          this.#checkSession(session);
+          for (const item of batch) if (item.order) checkOrderDeadline(item.order);
+        };
+        for (const { bytes, address, chain } of batch) {
+          checkBatch();
           const signedArray: number[] = await this.#rpc('solana_signTransaction', [
-            Array.from(transaction),
-            { accountAddress: account?.address },
+            Array.from(bytes),
+            { accountAddress: address, ...(chain ? { chain } : {}) },
           ]);
-          outputs.push({
-            signedTransaction: new Uint8Array(signedArray),
-          });
+          const signedTransaction = Uint8Array.from(signedArray);
+          await assertSolanaSignedWire(bytes, signedTransaction, address, false);
+          outputs.push({ signedTransaction });
         }
+        checkBatch();
         return outputs;
       },
     },
@@ -170,10 +165,11 @@ export class KeepKeySolanaWallet {
         ...inputs: { transaction: Uint8Array; account: WalletAccount; chain?: string; options?: any }[]
       ) => {
         const outputs: { signature: Uint8Array }[] = [];
-        for (const { transaction, account } of inputs) {
+        for (const { transaction, account, chain } of inputs) {
+          const address = this.#connectedAddress(account);
           const txSig: string = await this.#rpc('solana_signAndSendTransaction', [
             Array.from(transaction),
-            { accountAddress: account?.address },
+            { accountAddress: address, ...(chain ? { chain } : {}) },
           ]);
           // txSig is a base58 transaction signature string — decode to bytes
           outputs.push({
@@ -212,13 +208,16 @@ export class KeepKeySolanaWallet {
           typeof input.message === 'string'
             ? Array.from(new TextEncoder().encode(input.message))
             : Array.from(input.message);
-        return (await this.#rpc('solana_signOffchainMessage', [
+        const session = this.#session;
+        const result = (await this.#rpc('solana_signOffchainMessage', [
           {
             message: messageBytes,
             version: input.version,
             messageFormat: input.messageFormat,
           },
         ])) as { publicKey: string; signature: string };
+        this.#checkSession(session);
+        return result;
       },
     },
 
@@ -226,20 +225,15 @@ export class KeepKeySolanaWallet {
       version: '1.0.0' as const,
       signIn: async (...inputs: any[]) => {
         const outputs: { account: WalletAccount; signedMessage: Uint8Array; signature: Uint8Array }[] = [];
+        if (inputs.length && !this.#accounts.length) await this.#connect();
+        const session = this.#session;
         for (const input of inputs) {
-          // Ensure connected
-          if (this.#accounts.length === 0) {
-            const address = this.#cachedAddress || (await this.#rpc('solana_connect', []));
-            if (address) this.#setConnected(address);
-          }
-          // Honor a requested sign-in account when it matches one we hold.
-          const account =
-            (input?.address && this.#accounts.find(a => a.address === input.address)) || this.#accounts[0];
-          if (!account) throw new Error('Not connected');
+          const account = input?.address ? this.#accounts.find(a => a.address === input.address) : this.#accounts[0];
+          if (!account) throw new Error('Solana account unavailable. Connect again.');
 
           // Build SIWS message per CAIP-122 / EIP-4361
           const domain = input?.domain || location.host;
-          const address = input?.address || account.address;
+          const address = account.address;
           const uri = input?.uri || location.href;
           const version = input?.version || '1';
           const chainId = input?.chainId || 'mainnet';
@@ -267,6 +261,7 @@ export class KeepKeySolanaWallet {
             Array.from(messageBytes),
             { accountAddress: account.address },
           ]);
+          this.#checkSession(session);
 
           outputs.push({
             account,
@@ -288,24 +283,13 @@ export class KeepKeySolanaWallet {
     ) => void,
   ) {
     this.#walletRequest = walletRequest;
+  }
 
-    // Restore cached address from previous session for instant connect
-    try {
-      const cached = localStorage.getItem('keepkey-solana');
-      if (cached) {
-        const { address } = JSON.parse(cached);
-        if (address && typeof address === 'string') {
-          this.#cachedAddress = address;
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-
-    // Silent connect: pre-fetch address from vault (no popup needed).
-    // Only caches the address — does NOT set accounts (adapter needs to
-    // go through its own connect() flow for proper React event emission).
-    this.#silentConnect();
+  resetAccounts(): void {
+    this.#session++;
+    if (!this.#accounts.length) return;
+    this.#accounts = [];
+    this.#emitChange();
   }
 
   // ---------- Internal helpers ----------
@@ -319,44 +303,48 @@ export class KeepKeySolanaWallet {
     };
   }
 
-  #setConnected(address: string) {
-    this.#accounts = [this.#makeAccount(address)];
-    try {
-      localStorage.setItem('keepkey-solana', JSON.stringify({ address }));
-    } catch {
-      /* ignore */
-    }
-    this.#emitChange();
+  #checkSession(session: number) {
+    if (session !== this.#session) throw new Error('Solana wallet changed. Connect again.');
   }
 
-  // Populate accounts from the enumerated list (multi-account). The dApp picks
-  // an account and hands it back on each sign call; the background maps its
-  // address to the right derivation path.
-  #setAccounts(list: { address: string }[]) {
-    this.#accounts = list.filter(a => a?.address).map(a => this.#makeAccount(a.address));
-    try {
-      const primary = this.#accounts[0]?.address;
-      if (primary) localStorage.setItem('keepkey-solana', JSON.stringify({ address: primary }));
-    } catch {
-      /* ignore */
-    }
-    this.#emitChange();
+  #connectedAddress(account: WalletAccount) {
+    const address = account?.address;
+    if (!address || !this.#accounts.some(a => a.address === address))
+      throw new Error('Solana account unavailable. Connect again.');
+    return address;
   }
 
-  async #silentConnect() {
+  async #connect() {
+    // Always ask the extension. Page storage can outlive both the device
+    // and the service worker, and page scripts can write arbitrary values.
+    const session = this.#session;
     try {
-      const address: string = await this.#rpc('solana_connect', []);
-      if (address && typeof address === 'string') {
-        this.#cachedAddress = address;
-        try {
-          localStorage.setItem('keepkey-solana', JSON.stringify({ address }));
-        } catch {
-          /* ignore */
-        }
+      let list: { address: string }[] | undefined;
+      try {
+        list = await this.#rpc('solana_getAccounts', []);
+      } catch (error) {
+        // Only older backgrounds without enumeration need the single-account RPC.
+        if (![4200, -32601].includes((error as { code: number }).code)) throw error;
       }
-    } catch {
-      // Vault not ready or device not connected — ignore.
-      // User can manually connect later via standard:connect.
+      this.#checkSession(session);
+      if (!Array.isArray(list) || !list.length) {
+        const address = await this.#rpc('solana_connect', []);
+        this.#checkSession(session);
+        list = [{ address }];
+      }
+      if (list.some(a => typeof a?.address !== 'string' || !a.address)) throw new Error('Failed to connect to KeepKey');
+      // Preserve account references and avoid repeated change events on a reconnect.
+      if (list.length !== this.#accounts.length || list.some((a, i) => a.address !== this.#accounts[i].address)) {
+        const accounts = list.map(a => this.#makeAccount(a.address));
+        if (this.#accounts.length) this.#session++;
+        this.#accounts = accounts;
+        this.#emitChange();
+        if (this.#accounts !== accounts) throw new Error('Solana wallet changed. Connect again.');
+      }
+      return { accounts: this.#accounts };
+    } catch (error) {
+      if (session === this.#session) this.resetAccounts();
+      throw error;
     }
   }
 

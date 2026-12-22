@@ -16,6 +16,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { requestStorage } from '@extension/storage';
 import { buildHiveApprovalView } from '@extension/shared';
 import { HiveChecks, HiveDetails, HiveRequestSummary, hiveBlockReasonFor } from '../hive/HiveApproval';
+import { tokens } from '../../styles/tokens';
+import { JupiterZCard, useOrderSeconds } from './JupiterZCard';
 import RequestMethodCard from './RequestMethodCard';
 import ProjectInfoCard from './ProjectInfoCard';
 import RequestDetailsCard from './RequestDetailsCard';
@@ -48,7 +50,6 @@ export function OtherTransaction({ transaction: initialTransaction, handleRespon
     try {
       console.log(`Fetching transaction with id: ${id}`);
       const data = await requestStorage.getEventById(id);
-      console.log('Fetched transaction data:', data);
       // Only update if we got valid data — don't overwrite with null
       if (data) {
         setTransaction(data);
@@ -71,8 +72,26 @@ export function OtherTransaction({ transaction: initialTransaction, handleRespon
   const isHive = transaction?.chain === 'hive' || String(transaction?.networkId ?? '').startsWith('hive:');
   const hiveView = useMemo(() => (isHive ? buildHiveApprovalView(transaction) : null), [isHive, transaction]);
   const vaultBlocked = transaction?.clearSignReport?.protectionLevel === 'P0';
-  const blockReason = vaultBlocked ? 'Vault blocked this transaction' : hiveBlockReasonFor(hiveView, 'keepkey');
-  const approve = () => handleResponse('accept');
+  const solanaRequest =
+    transaction?.type === 'solana_signTransaction' || transaction?.type === 'solana_signAndSendTransaction';
+  const order = solanaRequest ? transaction.jupiterZ : undefined;
+  const seconds = useOrderSeconds(order);
+  // The background replaces the page's origin with Chrome's sender origin.
+  const origin = transaction?.requestInfo?.origin;
+  const webOrigin = typeof origin === 'string' && /^https?:\/\//.test(origin) ? origin : 'Unknown site';
+  let blockReason = vaultBlocked ? 'Vault blocked this transaction' : hiveBlockReasonFor(hiveView, 'keepkey');
+  if (solanaRequest && !blockReason) {
+    if (order && !seconds) blockReason = 'This order expired. Request a new quote.';
+    else if (transaction.unsignedTx?.firmwareCannotSign === true)
+      blockReason = 'KeepKey firmware cannot sign this transaction';
+    else if (!transaction.solanaTx) blockReason = 'Cannot review this Solana transaction';
+    else if (transaction.solanaTx.warnings.some((w: { code: string }) => w.code === 'NOT_SIGNER'))
+      blockReason = 'The selected account is not a signer';
+  }
+  const approve = () => {
+    if (blockReason || (order && Date.now() >= order.expiresAt)) return;
+    handleResponse('accept');
+  };
 
   const handleReload = () => {
     console.log('Reloading transaction with id:', transaction.id);
@@ -82,12 +101,40 @@ export function OtherTransaction({ transaction: initialTransaction, handleRespon
 
   return (
     <Flex direction="column" alignItems="center">
-      <Card padding="4" boxShadow="lg" borderRadius="md" width="100%" maxWidth="600px">
+      <Card
+        padding={order ? '3' : '4'}
+        boxShadow="lg"
+        borderRadius="md"
+        width="100%"
+        maxWidth="600px"
+        {...(order ? { bg: tokens.bg, color: tokens.text } : {})}>
         <Stack>
-          <ProjectInfoCard transaction={transaction} />
+          {order ? (
+            <Flex align="center" gap="2" justify="space-between">
+              <Text fontSize="sm" fontWeight={600} overflowWrap="anywhere">
+                {webOrigin}
+              </Text>
+              <Text color={tokens.dim} fontSize="xs" flexShrink={0}>
+                Solana
+              </Text>
+            </Flex>
+          ) : (
+            <ProjectInfoCard transaction={transaction} />
+          )}
           <Divider />
-          <ClearSignReportCard report={transaction?.clearSignReport} error={transaction?.clearSignReportError} />
-          {hiveView ? (
+          {order && (
+            <JupiterZCard
+              order={order}
+              seconds={seconds}
+              sending={transaction.type === 'solana_signAndSendTransaction'}
+            />
+          )}
+          <ClearSignReportCard
+            report={transaction?.clearSignReport}
+            error={transaction?.clearSignReportError}
+            makerPaysFee={!!order}
+          />
+          {order ? null : hiveView ? (
             <>
               <HiveRequestSummary view={hiveView} />
               <HiveChecks view={hiveView} />
@@ -126,9 +173,32 @@ export function OtherTransaction({ transaction: initialTransaction, handleRespon
               {blockReason}
             </Text>
           )}
-          <Flex justifyContent="center" alignItems="center">
-            <Button variant="solid" onClick={() => approve()} mr={2} isDisabled={!!blockReason} title={blockReason}>
-              Approve
+          <Flex
+            justifyContent="center"
+            alignItems="center"
+            {...(order
+              ? {
+                  position: 'sticky' as const,
+                  bottom: 0,
+                  bg: tokens.bg,
+                  py: '2',
+                  zIndex: 2,
+                  borderTopWidth: '1px',
+                  borderColor: tokens.lineHi,
+                }
+              : {})}>
+            <Button
+              variant="solid"
+              {...(order ? { px: 3, fontSize: 'xs' } : {})}
+              onClick={() => approve()}
+              mr={2}
+              isDisabled={!!blockReason}
+              title={blockReason}>
+              {order
+                ? transaction.type === 'solana_signAndSendTransaction'
+                  ? 'Sign and send'
+                  : 'Continue to Vault'
+                : 'Approve'}
             </Button>
             <Button variant="keycapSecondary" onClick={() => handleResponse('reject')}>
               Reject

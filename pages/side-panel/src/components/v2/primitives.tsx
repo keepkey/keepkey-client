@@ -120,6 +120,7 @@ export const HairlineRow = ({
   delta,
   deltaColor = tokens.faint,
   onClick,
+  onPreview,
   delayMs = 0,
 }: {
   icon: React.ReactNode;
@@ -129,11 +130,21 @@ export const HairlineRow = ({
   delta?: React.ReactNode;
   deltaColor?: string;
   onClick?: () => void;
+  onPreview?: (active: boolean) => void;
   delayMs?: number;
 }) => (
   <Box
     as={onClick ? 'button' : 'div'}
     onClick={onClick}
+    onMouseEnter={onPreview && (() => onPreview(true))}
+    onMouseLeave={onPreview && (() => onPreview(false))}
+    onFocus={
+      onPreview &&
+      (e => {
+        if (e.currentTarget.matches(':focus-visible')) onPreview(true);
+      })
+    }
+    onBlur={onPreview && (() => onPreview(false))}
     width="100%"
     display="grid"
     gridTemplateColumns="28px 1fr auto"

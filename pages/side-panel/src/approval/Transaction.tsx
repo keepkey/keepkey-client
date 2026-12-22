@@ -5,9 +5,11 @@ import OtherTransaction from './other';
 import TendermintTransaction from './tendermint';
 import ChainNotEnabledCard from './ChainNotEnabledCard';
 import { approvalStorage, requestStorage } from '@extension/storage';
-import { Flex, Spinner, Alert, AlertIcon, Button, Icon } from '@chakra-ui/react';
-import { WarningIcon } from '@chakra-ui/icons';
+import { Flex, Spinner, Alert, AlertIcon } from '@chakra-ui/react';
+import { archiveRequest } from './archiveRequest';
+import { RequestIssue } from './RequestIssue';
 import AwaitingApproval from './AwaitingApproval';
+import { isSolanaTwoStepTransfer } from './SolanaTransferSteps';
 import TxidPage from './TxidPage';
 import sendSoundFile from '../assets/sounds/send.mp3';
 import { initialApprovalView } from '@extension/shared';
@@ -40,12 +42,10 @@ const Transaction = ({
   const [txHash, setTxHash] = useState<string | null>(initialView.mode === 'txid' ? initialView.txHash : null);
   const [awaitingDeviceApproval, setAwaitingDeviceApproval] = useState<boolean>(initialView.mode === 'in_progress');
   const [transactionInProgress, setTransactionInProgress] = useState<boolean>(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(
-    initialView.mode === 'failed' ? initialView.error : event?.error || null,
-  );
-  // Categorical hint forwarded from the background so we can render
-  // category-specific UI (e.g. timeout) without regex-matching `message`.
-  const [errorKind, setErrorKind] = useState<string | null>(event?.errorKind || null);
+  const [liveIssue, setLiveIssue] = useState<{ error: unknown; kind?: string; code?: number } | null>(null);
+  const stored = initialApprovalView(event ?? { id: '' });
+  const issue =
+    liveIssue ?? (stored.mode === 'failed' ? { error: stored.error, kind: stored.errorKind, code: undefined } : null);
   const [showTxidPage, setShowTxidPage] = useState<boolean>(initialView.mode === 'txid');
   const [assetContext, setAssetContext] = useState<any>(null); // Local state for asset context
   const [explorerUrl, setExplorerUrl] = useState<string | null>(
@@ -78,7 +78,6 @@ const Transaction = ({
     requestAssetContext()
       .then((context: any) => {
         setAssetContext(context); // Set asset context state
-        console.log('assetContext: ', context);
       })
       .catch((error: any) => {
         console.error('Failed to fetch asset context:', error);
@@ -102,7 +101,7 @@ const Transaction = ({
     setShowRefreshWarning(true);
   };
 
-  const handleResponse = async (decision: 'accept' | 'reject') => {
+  const handleResponse = async (decision: 'accept' | 'reject', reviewingChanges = false) => {
     try {
       chrome.runtime.sendMessage({ action: 'eth_sign_response', response: { decision, eventId: event.id } });
 
@@ -110,7 +109,9 @@ const Transaction = ({
         await requestStorage.removeEventById(event.id);
         reloadEvents();
       } else if (decision === 'accept') {
-        if (hasDeviceStep) {
+        if (reviewingChanges) {
+          setTransactionInProgress(true);
+        } else if (hasDeviceStep) {
           setAwaitingDeviceApproval(true);
         } else {
           // Config-only flow (e.g. wallet_addEthereumChain). No device
@@ -128,10 +129,9 @@ const Transaction = ({
 
   useEffect(() => {
     const handleMessage = (message: any) => {
-      console.log('message received:', message);
-      // Only handle messages addressed to THIS event. Messages without an
-      // eventId are legacy/unscoped; accept them for backward compatibility
-      // so nothing hangs if an older handler is still in flight.
+      // A preflight error without an event ID must never replace another
+      // request’s approval. Legacy completion notifications may be unscoped.
+      if (message?.action === 'transaction_error' && !message.eventId) return;
       if (message?.eventId && message.eventId !== event.id) return;
       if (message.action === 'transaction_complete') {
         // Play success sound after device signs transaction
@@ -149,7 +149,6 @@ const Transaction = ({
         if (message.explorerTxLink && message.txHash) {
           const finalUrl = message.explorerTxLink + message.txHash;
           setExplorerUrl(finalUrl);
-          console.log('Explorer URL from message:', finalUrl);
         }
 
         setAwaitingDeviceApproval(false);
@@ -183,35 +182,11 @@ const Transaction = ({
             }, 500);
           });
       } else if (message.action === 'transaction_error') {
-        const errorDetails = message.error || message.e?.message || JSON.stringify(message.e);
-        const errorText = message.kind === 'broadcast_unknown' ? errorDetails : 'Transaction failed: ' + errorDetails;
-
-        // If user denied the transaction, just close the popup
-        if (
-          errorDetails.includes('User denied') ||
-          errorDetails.includes('user rejected') ||
-          errorDetails.includes('User rejected')
-        ) {
-          console.log('User denied transaction, dismissing approval overlay');
-          requestStorage
-            .removeEventById(event.id)
-            .then(() => {
-              setTimeout(() => {
-                onDismiss();
-              }, 1000);
-            })
-            .catch(() => {
-              setTimeout(() => {
-                onDismiss();
-              }, 1000);
-            });
-        } else {
-          // Show error for other types of failures
-          setErrorMessage(errorText);
-          setErrorKind(typeof message.kind === 'string' ? message.kind : null);
-          setAwaitingDeviceApproval(false);
-          setTransactionInProgress(false);
-        }
+        // Handle live and restored errors identically. A local Reject already
+        // removes its own event, whereas a Desktop refusal leaves this card.
+        setLiveIssue({ error: message.error ?? message.e, kind: message.kind, code: message.code });
+        setAwaitingDeviceApproval(false);
+        setTransactionInProgress(false);
       }
     };
 
@@ -223,7 +198,6 @@ const Transaction = ({
   }, [event.id]);
 
   useEffect(() => {
-    console.log('event:', event);
     if (event?.networkId) {
       if (event.networkId.includes('eip155')) {
         setTransactionType('evm');
@@ -283,7 +257,19 @@ const Transaction = ({
     }
   };
 
-  const handleCancel = () => {
+  const handleCancel = async () => {
+    if (event.jupiterZ) {
+      // Only stop this order. A request already submitted must settle.
+      chrome.runtime.sendMessage({ type: 'CANCEL_JUPITERZ', eventId: event.id }).catch(() => {});
+      return;
+    }
+    try {
+      await archiveRequest(event.id);
+    } catch {
+      // A restart would hide a request whose result has not reached history.
+      setLiveIssue({ error: 'Could not save request history', kind: 'interrupted' });
+      return;
+    }
     cancelRequest();
     setAwaitingDeviceApproval(false);
     setTransactionInProgress(false);
@@ -310,7 +296,7 @@ const Transaction = ({
       case 'utxo':
         return <UtxoTransaction transaction={event} handleResponse={handleResponse} />;
       case 'other':
-        return <OtherTransaction transaction={event} handleResponse={handleResponse} />;
+        return <OtherTransaction key={event.id} transaction={event} handleResponse={handleResponse} />;
       default:
         return <div>Unknown Transaction Type {transactionType}</div>;
     }
@@ -324,55 +310,27 @@ const Transaction = ({
     return <ChainNotEnabledCard event={event} onDismiss={onDismiss} />;
   }
 
-  if (errorMessage) {
-    // Treat timeouts as a soft retryable state, not a fatal error. The
-    // device is fine, the dApp request is just one-shot — the user has
-    // to reject and re-initiate from the dApp page. Loud red copy made
-    // this feel like something broke.
-    //
-    // Categorization comes from the typed `kind` forwarded by the
-    // background. A regex on `errorMessage` is the legacy fallback and
-    // exists only so older builds in the wild (or paths that haven't
-    // adopted createTimeoutError yet) still show the friendlier card.
-    const isUnknown = errorKind === 'broadcast_unknown';
-    const isTimeout = errorKind === 'timeout' || (!errorKind && /timed out|timeout/i.test(errorMessage));
-    const status = isTimeout || isUnknown ? 'warning' : 'error';
-    const heading = isUnknown
-      ? 'Confirmation unknown'
-      : isTimeout
-        ? 'Took too long'
-        : errorKind === 'reverted'
-          ? 'This transaction would fail'
-          : errorKind === 'interrupted'
-            ? 'Request interrupted'
-            : 'Error Occurred';
-    const body = isTimeout
-      ? 'No response from your KeepKey in time. Reject the request in the dApp, then try again.'
-      : errorMessage;
-    const buttonLabel = 'Close';
+  if (issue) {
+    // Closing an outcome must not reload Chrome’s service worker or cancel
+    // other pending approvals. Preserve a known transaction ID for history.
+    const dismissIssue = async () => {
+      await archiveRequest(event.id);
+      onDismiss();
+    };
     return (
-      <Flex direction="column" height="100vh" alignItems="center" justifyContent="center" p={6}>
-        <Alert
-          status={status}
-          variant="subtle"
-          flexDirection="column"
-          alignItems="center"
-          justifyContent="center"
-          textAlign="center"
-          minHeight="200px"
-          borderRadius="lg">
-          <AlertIcon boxSize="40px" mr={0} />
-          <Flex direction="column" mt={4} alignItems="center">
-            <h3 style={{ fontSize: '18px', fontWeight: 'bold', marginBottom: '12px' }}>{heading}</h3>
-            <p style={{ marginBottom: '20px' }}>{body}</p>
-            <Flex gap={2}>
-              <Button variant="keycapSecondary" onClick={handleCancel}>
-                {buttonLabel}
-              </Button>
-            </Flex>
-          </Flex>
-        </Alert>
-      </Flex>
+      <RequestIssue
+        {...issue}
+        kind={
+          event.status === 'confirmation_unknown' || event.errorKind === 'broadcast_unknown'
+            ? 'broadcast_unknown'
+            : (issue.kind ?? event.errorKind)
+        }
+        siteUrl={event.siteUrl}
+        networkId={event.networkId}
+        method={event.type}
+        txid={event.txid || event.txHash}
+        onClose={dismissIssue}
+      />
     );
   }
 
@@ -384,16 +342,18 @@ const Transaction = ({
     );
   }
 
-  // No-device config flow that's been accepted: hide the review form
-  // and the "approve on device" overlay entirely. Render a minimal
-  // "Saving…" state while the background finishes writing the config
-  // and fires signature_complete (which dismisses via onDismiss).
-  if (transactionInProgress && !hasDeviceStep) {
+  // The first decision about changed fees or allowance only requests a fresh report.
+  // Keep the device instructions for the decision that actually signs.
+  if (transactionInProgress) {
     return (
       <Flex direction="column" justify="center" align="center" height="60vh" gap={4}>
         <Spinner size="xl" thickness="4px" color="teal.300" />
         <p style={{ color: 'rgba(255,255,255,0.7)', textAlign: 'center' }}>
-          {event?.type === 'wallet_addEthereumChain' ? 'Saving network configuration…' : 'Processing…'}
+          {hasDeviceStep
+            ? 'Checking changes with KeepKey Desktop…'
+            : event?.type === 'wallet_addEthereumChain'
+              ? 'Saving network configuration…'
+              : 'Processing…'}
         </p>
       </Flex>
     );
@@ -401,11 +361,16 @@ const Transaction = ({
 
   return (
     <div>
-      {transactionInProgress && <Spinner />}
-
       {!awaitingDeviceApproval && renderTransaction()}
 
-      {awaitingDeviceApproval && <AwaitingApproval onCancel={handleCancel} />}
+      {awaitingDeviceApproval && (
+        <AwaitingApproval
+          onCancel={handleCancel}
+          twoStep={isSolanaTwoStepTransfer(event)}
+          order={event.jupiterZ}
+          sending={event.type === 'solana_signAndSendTransaction'}
+        />
+      )}
 
       {showRefreshWarning && (
         <Alert status="warning" mt={4}>

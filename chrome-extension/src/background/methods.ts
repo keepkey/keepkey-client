@@ -33,6 +33,31 @@ import { failedEventPatch } from '@extension/shared';
 
 // Identical in-flight approval requests share one card (KEEPKEY-192).
 const inflightRequests = createInflightRequests((...a) => console.warn(' | METHODS | ', ...a));
+// A device swap can happen before the card exists, or after a decision while
+// it is being persisted. Never take a session identifier from a page.
+let approvalGeneration = 0;
+const walletChanged = () => createProviderRpcError(4100, 'KeepKey wallet changed. Reconnect and review again.');
+// Discard late account and sign-only replies. Once a send is submitted, its
+// receipt must still reach the caller so a reconnect never prompts a retry.
+const walletBoundReplies = new Set([
+  'eth_accounts',
+  'eth_requestAccounts',
+  'request_accounts',
+  'wallet_getPermissions',
+  'wallet_requestPermissions',
+  'personal_sign',
+  'eth_sign',
+  'eth_signTypedData',
+  'eth_signTypedData_v3',
+  'eth_signTypedData_v4',
+  'eth_signTransaction',
+  'solana_connect',
+  'solana_getPublicKey',
+  'solana_getAccounts',
+  'solana_signMessage',
+  'solana_signOffchainMessage',
+  'solana_signTransaction',
+]);
 
 const TAG = ' | METHODS | ';
 
@@ -69,14 +94,17 @@ const TAG = ' | METHODS | ';
 
  */
 
-const requireApproval = async function (
+const waitForWalletApproval = async function (
   networkId: string,
   requestInfo: any,
   chain?: any,
   method?: string,
   params?: any,
+  deadline?: number,
+  review?: { signal: AbortSignal; onShown: () => void },
 ): Promise<any> {
   const tag = TAG + ' | requireApproval | ';
+  const generation = approvalGeneration;
   // Set once the bridge's approval mirror has an entry; settled on every exit
   // path (approve/reject, timeout, throw).
   let pendingKey: string | null = null;
@@ -144,6 +172,9 @@ const requireApproval = async function (
 
     // Register before opening the panel so immediate UI or agent decisions are observed.
     const approval = waitForApprovalDecision(requestInfo.id, {
+      deadline,
+      signal: review?.signal,
+      onShown: review?.onShown,
       log: (...args) => console.log(tag, ...args),
       onReady: decide => {
         if (pendingKey) agentDecisions.set(pendingKey, decide);
@@ -155,11 +186,12 @@ const requireApproval = async function (
       },
     });
 
-    await openSidePanel(requestInfo);
+    if (review) void openSidePanel(requestInfo);
+    else await openSidePanel(requestInfo);
     const decision = await approval;
     // Persist the decision: a reopened/reloaded side panel must show this
     // request as in progress, never as a fresh card to approve again.
-    if (decision?.success && requestInfo?.id) {
+    if (generation === approvalGeneration && decision?.success && requestInfo?.id) {
       await requestStorage
         .updateEventById(requestInfo.id, { status: 'approved', approvedAt: new Date().toISOString() } as any)
         .catch(e => console.warn(tag, 'could not persist approval', e));
@@ -179,6 +211,11 @@ const requireApproval = async function (
 // collide across tabs, so they can't be the handle.
 const agentDecisions = new Map<string, (accept: boolean) => void>();
 
+export function cancelWalletApprovals() {
+  ++approvalGeneration;
+  for (const decide of [...agentDecisions.values()]) decide(false);
+}
+
 export function decidePendingApproval(key: string, accept: boolean): boolean {
   const decide = agentDecisions.get(key);
   if (!decide) return false;
@@ -196,19 +233,41 @@ export const handleWalletRequest = async (
   params: any[],
   __KEEPKEY_WALLET: any,
   getActiveAddress: () => string,
+  fromSidePanel = false,
 ): Promise<any> => {
   const startedAt = Date.now();
   const origin = requestInfo?.siteUrl || requestInfo?.href || '';
+  const generation = approvalGeneration;
   recordSite(origin, chain);
   try {
     const route = () =>
       withServiceWorkerKeepAlive(() =>
-        routeWalletRequest(requestInfo, chain, method, params, __KEEPKEY_WALLET, getActiveAddress),
+        routeWalletRequest(
+          requestInfo,
+          chain,
+          method,
+          params,
+          __KEEPKEY_WALLET,
+          getActiveAddress,
+          fromSidePanel,
+          generation,
+        ),
       );
     // Key computed before routing: handlers fill nonce/gas into params.
     const result = shouldDedupe(method)
-      ? await inflightRequests.run(requestKey(requestInfo?.origin || origin, chain, method, params), route)
+      ? await inflightRequests.run(
+          generation +
+            ':' +
+            requestKey(
+              fromSidePanel ? chrome.runtime.getURL('side-panel/index.html') : requestInfo?.origin || origin,
+              chain,
+              method,
+              params,
+            ),
+          route,
+        )
       : await route();
+    if (generation !== approvalGeneration && walletBoundReplies.has(method)) throw walletChanged();
     recordProviderCall({ ts: Date.now(), origin, chain, method, params, result, durationMs: Date.now() - startedAt });
     return result;
   } catch (error: any) {
@@ -233,8 +292,25 @@ const routeWalletRequest = async (
   params: any[],
   __KEEPKEY_WALLET: any,
   getActiveAddress: () => string,
+  fromSidePanel: boolean,
+  generation: number,
 ): Promise<any> => {
-  const ADDRESS = getActiveAddress();
+  const currentAddress = () => {
+    if (generation !== approvalGeneration) throw walletChanged();
+    return getActiveAddress();
+  };
+  const ADDRESS = currentAddress();
+  const requireApproval = async (...args: Parameters<typeof waitForWalletApproval>) => {
+    const decision = generation === approvalGeneration ? await waitForWalletApproval(...args) : undefined;
+    if (generation !== approvalGeneration) {
+      // The handler may have saved this event after the switch cleanup ran.
+      // No signing or submission can have started for this approval yet.
+      const eventId = args[1]?.id;
+      if (eventId) await requestStorage.removeEventById(eventId).catch(() => {});
+      throw walletChanged();
+    }
+    return decision;
+  };
   const tag = ' | handleWalletRequest | ';
   try {
     console.log(tag, 'id:', requestInfo.id);
@@ -242,6 +318,9 @@ const routeWalletRequest = async (
     console.log(tag, 'method:', method);
     if (!chain) throw Error('Chain not provided!');
     if (!requestInfo) throw Error('Cannot validate request! Refusing to proceed.');
+    // A page's counter may repeat across tabs and wallet changes. The content
+    // bridge correlates responses separately. Use a private id for card cleanup.
+    if (shouldDedupe(method)) requestInfo.id = uuidv4();
     if (method === 'transfer') assertSendableAsset(chain, params?.[0]?.caip);
 
     switch (chain) {
@@ -253,7 +332,7 @@ const routeWalletRequest = async (
           ADDRESS,
           __KEEPKEY_WALLET,
           requireApproval,
-          getActiveAddress,
+          currentAddress,
         );
         break;
       }
@@ -306,7 +385,15 @@ const routeWalletRequest = async (
         break;
       }
       case 'solana': {
-        return await handleSolanaRequest(method, params, requestInfo, ADDRESS, __KEEPKEY_WALLET, requireApproval);
+        return await handleSolanaRequest(
+          method,
+          params,
+          requestInfo,
+          ADDRESS,
+          __KEEPKEY_WALLET,
+          requireApproval,
+          fromSidePanel,
+        );
         break;
       }
       case 'tron':
@@ -328,7 +415,7 @@ const routeWalletRequest = async (
       }
     }
   } catch (error) {
-    console.error(tag, `Error processing method ${method}:`, error);
+    if (chain !== 'solana') console.error(tag, `Error processing method ${method}:`, error);
 
     // Extract error message - prefer structured error message over JSON stringification
     let errorMessage: string;
@@ -379,6 +466,7 @@ const routeWalletRequest = async (
       eventId: requestInfo?.id,
       error: errorMessage,
       kind,
+      ...(kind === 'user_rejected' ? { code: (error as ProviderRpcError).code } : {}),
     });
 
     if ((error as ProviderRpcError).code && (error as ProviderRpcError).message) {

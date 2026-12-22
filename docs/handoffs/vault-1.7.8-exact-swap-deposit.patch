@@ -1,0 +1,212 @@
+diff --git a/projects/keepkey-vault/__tests__/swap-evm-deposit-amount.test.ts b/projects/keepkey-vault/__tests__/swap-evm-deposit-amount.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a06bacbdaecfe33e212a76213db4d34a8cc13db
+--- /dev/null
++++ b/projects/keepkey-vault/__tests__/swap-evm-deposit-amount.test.ts
+@@ -0,0 +1,63 @@
++import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
++import { CHAINS } from '../src/shared/chains'
++import type { ExecuteSwapParams } from '../src/shared/types'
++
++// Exercise the real preview and execution builders, stopping at the signing boundary.
++let balance: string
++const signed: bigint[] = []
++const pioneer = {
++  GetNonceByNetwork: async () => ({ data: { nonce: 7 } }),
++  GetGasPriceByNetwork: async () => ({ data: { average: 1 } }),
++  GetBalanceAddressByNetwork: async () => ({ data: { nativeBalance: balance } }),
++}
++mock.module('../src/bun/pioneer', () => ({ getPioneer: async () => pioneer, getPioneerApiBase: () => 'https://fixture.invalid', getQueryKey: () => 'fixture' }))
++mock.module('electrobun/main', () => ({ Utils: { paths: { userData: '/private/tmp/vault-evm-deposit-test' } } }))
++mock.module('electrobun/main/utils', () => ({ paths: { userData: '/private/tmp/vault-evm-deposit-test' } }))
++const { executeSwap, previewSwapBuild } = await import('../src/bun/swap')
++
++const originalFetch = globalThis.fetch
++beforeEach(() => {
++  globalThis.fetch = (async () => { throw new Error('Unexpected network access') }) as typeof fetch
++  signed.length = 0
++  balance = '0.01705' // 0.0166 ETH + 150,000 gas at the 3 gwei floor
++})
++afterEach(() => { globalThis.fetch = originalFetch })
++
++const deposit = '0x1111111111111111111111111111111111111111'
++const principal = 16_600_000_000_000_000n
++const params: ExecuteSwapParams = {
++  fromChainId: 'ethereum', fromCaip: 'eip155:1/slip44:60', fromAddressOverride: '0x2222222222222222222222222222222222222222',
++  toChainId: 'solana', toCaip: CHAINS.find(c => c.id === 'solana')!.caip, toAddressOverride: 'So11111111111111111111111111111111111111112',
++  amount: '0.0166', expectedOutput: '0.4', memo: '', inboundAddress: deposit, integration: 'nearIntents', swapper: 'NEAR Intents',
++  relayTx: { chainId: 1, to: deposit, value: principal.toString(), data: '0x', isDepositChannel: true },
++}
++const context: any = {
++  wallet: { ethSignTx: async (tx: { value: string }) => { signed.push(BigInt(tx.value)); throw new Error('TEST_STOP_BEFORE_DEVICE') } },
++  getAllChains: () => CHAINS, getEvmRpcSource: () => 'eip155:1', getBtcXpub: () => undefined, getAllBtcXpubs: () => [],
++  pushSubStage: () => {}, wrapSign: async (sign: () => Promise<any>) => sign(),
++}
++
++for (const isMax of [false, true]) {
++  test('native ETH deposit refuses a shortfall before signing, including one wei (Max=' + isMax + ')', async () => {
++    const request = { ...params, isMax }
++    const preview = await previewSwapBuild(request, context)
++    expect(BigInt(preview.unsignedTx.value)).toBe(principal)
++    for (const available of ['0.01660011057229376', '0.017049999999999999']) {
++      balance = available
++      const refusal = isMax ? /Relay quote is stale/ : /Insufficient ETH for Relay transaction/
++      await expect(previewSwapBuild(request, context)).rejects.toThrow(refusal)
++      await expect(executeSwap(request, context)).rejects.toThrow(refusal)
++      expect(signed).toHaveLength(0)
++    }
++  })
++
++  test('no change to the signed principal with exact or surplus funding (Max=' + isMax + ')', async () => {
++    // Chainflip shares the native EVM builder and needs no live 1Click order.
++    const request = { ...params, isMax, integration: 'chainflip', swapper: 'Chainflip' }
++    for (const available of ['0.01705', '1']) {
++      balance = available
++      await expect(executeSwap(request, context)).rejects.toThrow('TEST_STOP_BEFORE_DEVICE')
++    }
++    expect(signed).toEqual([principal, principal])
++  })
++}
+diff --git a/projects/keepkey-vault/__tests__/swap-quote-lease.test.ts b/projects/keepkey-vault/__tests__/swap-quote-lease.test.ts
+index f33c38ee2c254cfbea1546649439efd280e17830..3a7f402fcbe53b609894dde949b140686a741841 100644
+--- a/projects/keepkey-vault/__tests__/swap-quote-lease.test.ts
++++ b/projects/keepkey-vault/__tests__/swap-quote-lease.test.ts
+@@ -4,7 +4,7 @@ import { assessSwapRisk } from '../src/shared/swap-risk'
+ import type { ExecuteSwapParams, SwapAsset, SwapQuote, SwapQuoteParams } from '../src/shared/types'
+ import { parseQuoteResponse } from '../src/bun/swap-parsing'
+ 
+-const from = { chainId: 'ethereum', decimals: 18 } as SwapAsset
++const from = { chainId: 'ethereum', chainFamily: 'evm', decimals: 18 } as SwapAsset
+ const to = { chainId: 'ripple', decimals: 6 } as SwapAsset
+ const request: SwapQuoteParams = { fromCaip: 'eip155:1/slip44:60', toCaip: 'ripple:0/slip44:144', amount: '0.003', fromAddress: 'sender', toAddress: 'recipient' }
+ const quote: SwapQuote = { inboundAddress: 'deposit', memo: '', expectedOutput: '6', minimumOutput: '5.9',
+@@ -23,6 +23,20 @@ function setup(overrides: Partial<SwapQuote> = {}, riskOverrides = {}, requestOv
+   return { leases, issued, execution, tick: (ms: number) => { time += ms }, risk }
+ }
+ 
++test('only Desktop can mark a native EVM channel for exact-value execution', () => {
++  const relayTx = { chainId: 1, to: 'deposit', data: '0x', value: '3000000000000000', isDepositChannel: true }
++  const { issued, leases, execution } = setup({ relayTx, minAmountIn: '0.003' })
++  expect(issued.exactEvmDepositValue).toBe(true)
++  expect(leases.claim(execution, 7).params.relayTx).toEqual(relayTx)
++  expect(setup({ exactEvmDepositValue: true }).issued.exactEvmDepositValue).toBeUndefined()
++  expect(setup({ relayTx, exactEvmDepositValue: true }, {}, { fromCaip: 'eip155:1/erc20:0xtoken' }).issued.exactEvmDepositValue).toBeUndefined()
++  expect(() => setup({ relayTx: { ...relayTx, value: '2999999999999999' } })).toThrow(/deposit/)
++  expect(() => setup({ relayTx, minAmountIn: '0.003000000000000001' })).toThrow(/minimum/)
++  expect(() => setup({ relayTx, netFromAmount: '0.002' })).toThrow(/deposit/)
++  expect(() => setup({ relayTx: { ...relayTx, value: 'invalid' } })).toThrow(/deposit/)
++  expect(() => setup({ relayTx }, {}, { amount: '0.0030000000000000001', isMax: true })).toThrow(/deposit/)
++})
++
+ test('rechecking a NEAR deposit reads only the original unspent order in this wallet session', () => {
+   const fromCaip = 'bip122:12a765e31ffd4059bada1e25190f6e98/slip44:2'
+   const { leases, issued, execution, tick } = setup({}, {}, { fromCaip })
+diff --git a/projects/keepkey-vault/src/bun/swap-quote-lease.ts b/projects/keepkey-vault/src/bun/swap-quote-lease.ts
+index 6ae70ba3db7db31b4a531811c2b98888817c3e8a..bbbacd763c7608557c3ee096fee8909d1636fdd0 100644
+--- a/projects/keepkey-vault/src/bun/swap-quote-lease.ts
++++ b/projects/keepkey-vault/src/bun/swap-quote-lease.ts
+@@ -1,6 +1,8 @@
+ import type { ExecuteSwapParams, SwapAsset, SwapQuote, SwapQuoteParams } from '../shared/types'
+ import type { SwapRisk } from '../shared/swap-risk'
+-import { canonicalizeCaip } from '../shared/swap-discovery'
++import { canonicalizeCaip, parseCaip } from '../shared/swap-discovery'
++import { canonicalSwapAmount } from '../shared/swap-amount'
++import { decimalToBaseUnitsStrict } from '../shared/max-send'
+ import { CONFIRM_SLIPPAGE_BPS } from '../shared/slippage'
+ import { computeEffectiveSlippageBps } from '../shared/swap-warnings'
+ import { isNearIntentsPlainDepositSource, isNearIntentsRoute } from '../shared/swap-deposit-routing'
+@@ -23,6 +25,22 @@ const routeFields = ['memo', 'inboundAddress', 'router', 'expiry', 'expectedOutp
+ const APPROVAL_STEPS = new Set(['approval', 'erc20Approve'])
+ const RATE_FREE_STEPS = new Set([...APPROVAL_STEPS, 'loadClearsignSigner'])
+ 
++// Only Desktop can grant this guarantee. Compare the requested amount,
++// deposit and route minimum in atomic units before issuing the lease.
++function checkNativeEvmDeposit(params: SwapQuoteParams, quote: SwapQuote, from: SwapAsset): true | undefined {
++  if (quote.relayTx?.isDepositChannel !== true || from.chainFamily !== 'evm' || parseCaip(params.fromCaip).isToken) return
++  const { value } = quote.relayTx
++  const amount = canonicalSwapAmount(params.amount, from.decimals)
++  const minimum = canonicalSwapAmount(quote.minAmountIn ?? '0', from.decimals)
++  if (!amount || amount === '0' || !minimum || typeof value !== 'string' || !/^(?:0x[0-9a-fA-F]{1,64}|[0-9]{1,78})$/.test(value)
++    || BigInt(value) !== decimalToBaseUnitsStrict(amount, from.decimals)
++    || BigInt(value) < decimalToBaseUnitsStrict(minimum, from.decimals)
++    || (quote.netFromAmount != null && canonicalSwapAmount(quote.netFromAmount, from.decimals) !== amount)) {
++    throw new Error('Native EVM deposit does not match the quoted amount or route minimum. Get a new quote.')
++  }
++  return true
++}
++
+ /** Wallet-session-local, immutable, bounded quotes. Claim synchronously before
+  * any await, and recheck immediately before each device signature: the session
+  * always, the age only for quote-bound steps. Pre-sign build failures can
+@@ -46,7 +64,8 @@ export function createSwapQuoteLeases(now = Date.now, id = () => crypto.randomUU
+     const expires = Math.min(created + risk.quoteMaxAgeMs, quote.expiry == null ? Infinity : quote.expiry * 1000,
+       quote.oneClickReview?.expiresAt ?? Infinity, quote.nearOrderReview?.expiresAt ?? Infinity)
+     if (!Number.isFinite(expires) || expires <= created) throw new Error('Swap quote has expired. Get a new quote.')
+-    const result = { ...quote, quoteId: id(), quoteCreatedAt: created, quoteExpiresAt: expires, risk }
++    const result = { ...quote, quoteId: id(), quoteCreatedAt: created, quoteExpiresAt: expires, risk,
++      exactEvmDepositValue: checkNativeEvmDeposit(params, quote, from) }
+     entries.set(result.quoteId, structuredClone({ params, quote: result, from, to, session, consumed: false }))
+     return result
+   }
+diff --git a/projects/keepkey-vault/src/bun/swap.ts b/projects/keepkey-vault/src/bun/swap.ts
+index 9ddc8c99a78079540b0b2bdf8e607f74aa4eabeb..7ca193df3e083c7aef0cc9ebb41e9aa2a5293e10 100644
+--- a/projects/keepkey-vault/src/bun/swap.ts
++++ b/projects/keepkey-vault/src/bun/swap.ts
+@@ -2272,27 +2272,15 @@ async function buildRelaySwapTx(
+   if (nativeBalance === undefined) {
+     throw new Error(`Unable to verify ${fromChain.symbol} balance for Relay transaction — refusing to sign. Try refreshing the quote.`)
+   }
+-  // sendMax trim for deposit-channel swaps (Chainflip / NEAR Intents):
+-  // For these the deposited value is fully under our control. Trim to fit when:
+-  //   (a) isMax=true — frontend sent full balance, no gas reserve subtracted yet
+-  //   (b) isMax=false + wouldExceed — balance changed since the quote was fetched
+-  // Calldata relay txs (standard Relay routes) are NOT trimmed here — the relay.data
+-  // encodes the route and the value must match what was quoted. A large mismatch means
+-  // the quote was fetched from a different address; fail loudly so the user re-quotes.
+-  let effectiveRelayValue = relayValue
+-  if (!signedDeposit && relay.isDepositChannel && !isErc20Source && nativeBalance > relayGasReserve) {
+-    const wouldExceed = relayValue + relayGasReserve > nativeBalance
+-    if (params.isMax || wouldExceed) {
+-      effectiveRelayValue = nativeBalance - relayGasReserve
+-      console.log(`${TAG} deposit channel value trim (isMax=${params.isMax}, stale=${wouldExceed && !params.isMax}): ${formatWei(relayValue, fromChain.decimals)} → ${formatWei(effectiveRelayValue, fromChain.decimals)} ${fromChain.symbol} (live bal: ${formatWei(nativeBalance, fromChain.decimals)}, gas: ${formatWei(relayGasReserve, fromChain.decimals)})`)
+-    }
+-  }
+-  const effectiveRelayRequired = effectiveRelayValue + relayGasReserve + approveGasReserve
+-  console.log(`${TAG} relay gas check: value=${formatWei(effectiveRelayValue, fromChain.decimals)} gasReserve=${formatWei(relayGasReserve, fromChain.decimals)} required=${formatWei(effectiveRelayRequired, fromChain.decimals)} balance=${formatWei(nativeBalance, fromChain.decimals)} ${fromChain.symbol}`)
+-  if (nativeBalance < effectiveRelayRequired) {
++  // A native deposit funds an order for exactly the quoted value. MAX must
++  // reserve gas before quoting. A balance or fee change may invalidate the
++  // order, but can never change the amount in preview or at signing time.
++  const relayRequired = relayValue + relayGasReserve + approveGasReserve
++  console.log(`${TAG} relay gas check: value=${formatWei(relayValue, fromChain.decimals)} gasReserve=${formatWei(relayGasReserve, fromChain.decimals)} required=${formatWei(relayRequired, fromChain.decimals)} balance=${formatWei(nativeBalance, fromChain.decimals)} ${fromChain.symbol}`)
++  if (nativeBalance < relayRequired) {
+     const haveStr = formatWei(nativeBalance, fromChain.decimals)
+-    const needStr = formatWei(effectiveRelayRequired, fromChain.decimals)
+-    const valStr = formatWei(effectiveRelayValue, fromChain.decimals)
++    const needStr = formatWei(relayRequired, fromChain.decimals)
++    const valStr = formatWei(relayValue, fromChain.decimals)
+     const gasStr = formatWei(relayGasReserve, fromChain.decimals)
+     // Large mismatch (value > 2× balance) almost always means a stale quote from
+     // a different address — tell the user explicitly rather than suggesting MAX.
+@@ -2322,7 +2310,7 @@ async function buildRelaySwapTx(
+     nonce: toHex(BigInt(nonce)),
+     gasLimit: toHex(BigInt(gasLimit)),
+     to: relay.to,
+-    value: toHex(effectiveRelayValue),
++    value: toHex(relayValue),
+     data: relay.data,
+   }
+ 
+diff --git a/projects/keepkey-vault/src/shared/types.ts b/projects/keepkey-vault/src/shared/types.ts
+index a3f3e4773a81094dedea98228d038ff259303a07..ba4d847247ad45fe34661e0a82f4b2f3ea522b5a 100644
+--- a/projects/keepkey-vault/src/shared/types.ts
++++ b/projects/keepkey-vault/src/shared/types.ts
+@@ -2395,6 +2395,8 @@ export interface SwapQuote {
+   nearDepositIdentity?: import('./near-deposit').NearDepositIdentity
+   /** Vault-issued, single-execution identity; never a provider's quote ID. */
+   quoteId?: string
++  /** Desktop guarantees this native EVM deposit will keep its quoted value or fail before signing. */
++  exactEvmDepositValue?: true
+   quoteCreatedAt?: number
+   quoteExpiresAt?: number
+   risk?: import('./swap-risk').SwapRisk

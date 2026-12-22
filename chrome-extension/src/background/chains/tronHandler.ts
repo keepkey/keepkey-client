@@ -21,15 +21,21 @@ const TRONGRID_URL = 'https://api.trongrid.io';
 // m/44'/195'/0'/0/0 — standard Tron account 0
 const TRON_ADDRESS_N = [0x80000000 + 44, 0x80000000 + 195, 0x80000000 + 0, 0, 0];
 
-const TRON_NETWORK_ID = 'tron:27Lqcw';
+export const TRON_NETWORK_ID = 'tron:27Lqcw';
 const TRON_CAIP = 'tron:27Lqcw/slip44:195';
 const TRON_PUBKEY_NOTE = 'Tron account 0';
 
 // Cached address from device — populated lazily on first call.
 let cachedAddress: string | null = null;
+let tronSession = 0;
+
+function assertTronSession(session: number) {
+  if (session !== tronSession) throw createProviderRpcError(4100, 'Tron wallet changed. Review again.');
+}
 
 /** Reset cached state (called when the device disconnects or wallet re-inits). */
 export function resetTronState() {
+  tronSession++;
   cachedAddress = null;
 }
 
@@ -46,7 +52,7 @@ export async function prefetchTronPubkey(): Promise<void> {
   }
 }
 
-async function getTronAddress(foreground = false): Promise<string> {
+export async function getTronAddress(foreground = false): Promise<string> {
   if (cachedAddress) return cachedAddress;
 
   // Persisted pubkey cache — works in watch-only mode.
@@ -56,8 +62,10 @@ async function getTronAddress(foreground = false): Promise<string> {
     return walletAddress;
   }
 
+  const session = tronSession;
   if (!wallet.isDeviceConnected() && !foreground) {
     const reachable = await wallet.probeDevice();
+    assertTronSession(session);
     if (!reachable) {
       throw createProviderRpcError(
         -32603,
@@ -68,6 +76,7 @@ async function getTronAddress(foreground = false): Promise<string> {
 
   const sdk = wallet.getSdk();
   const result = await readFromVault(sdk, '/addresses/tron', { address_n: TRON_ADDRESS_N }, foreground);
+  assertTronSession(session);
   const address = result?.address || (result as any);
   if (!address || typeof address !== 'string') {
     throw createProviderRpcError(-32603, 'Vault returned invalid Tron address');
@@ -92,6 +101,7 @@ async function getTronAddress(foreground = false): Promise<string> {
     console.warn(TAG, 'Failed to cache Tron address:', e);
   }
 
+  assertTronSession(session);
   return address;
 }
 
@@ -117,12 +127,14 @@ function tronAccountPath(addressNList: unknown): number[] {
 /** Address of any Tron account: account 0 from the cache, others (or a show-on-device request) from Vault. */
 async function tronAddressAt(addressNList: number[], showDisplay = false): Promise<string> {
   if (!showDisplay && addressNList.every((seg, i) => seg === TRON_ADDRESS_N[i])) return getTronAddress(true);
+  const session = tronSession;
   const result = await readFromVault(
     wallet.getSdk(),
     '/addresses/tron',
     { address_n: addressNList, show_display: showDisplay },
     true,
   );
+  assertTronSession(session);
   if (typeof result?.address !== 'string' || !result.address) {
     throw createProviderRpcError(-32603, 'Vault returned invalid Tron address');
   }
