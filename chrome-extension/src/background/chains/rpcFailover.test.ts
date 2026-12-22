@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const getBlockchainData = vi.fn();
 const getChainInfo = vi.fn();
 const getLastResortRpcs = vi.fn();
+const providers: Record<string, object> = {};
 
 vi.mock('@extension/storage', () => ({
   blockchainDataStorage: { getBlockchainData: (...a: unknown[]) => getBlockchainData(...a) },
@@ -15,13 +16,14 @@ vi.mock('./registry', () => ({
   getChainInfo: (...a: unknown[]) => getChainInfo(...a),
   // makeStaticProvider just needs to return an identifiable stub; the test's
   // `op` receives (provider, url) and keys its behavior off `url`.
-  makeStaticProvider: (url: string) => ({ __url: url }),
+  makeStaticProvider: (url: string) => ({ __url: url, ...providers[url] }),
 }));
 vi.mock('./lastResortRpcs', () => ({
   getLastResortRpcs: (...a: unknown[]) => getLastResortRpcs(...a),
 }));
 
 import { withRpcFailoverByNetworkId, isTransientRpcError } from './rpcFailover';
+import { checkDepositFunding } from '../swapDepositCheck';
 
 describe('isTransientRpcError', () => {
   it('classifies rate-limit / throttle / 429 as transient', () => {
@@ -135,5 +137,29 @@ describe('withRpcFailoverByNetworkId', () => {
       'https://pioneer.test',
       'https://lastresort.test',
     ]);
+  });
+});
+
+describe('swap deposit funding check', () => {
+  const good = {
+    send: async () => '0x1',
+    getBalance: async () => 10n ** 18n,
+    getTransactionCount: async () => 1,
+    getFeeData: async () => ({ maxFeePerGas: 1n }),
+  };
+  const missing = async () => Promise.reject(new Error('missing response for request (code=BAD_DATA)'));
+  it.each([
+    ['drops part of a batch', { getBalance: missing }],
+    ['has no fee data', { getFeeData: async () => ({ maxFeePerGas: null, gasPrice: null }) }],
+    ['is on another chain', { send: async () => '0x2105' }],
+  ])('tries the next server when the first %s', async (_name, bad) => {
+    getBlockchainData.mockResolvedValue(null);
+    getLastResortRpcs.mockReturnValue([]);
+    getChainInfo.mockResolvedValue({ rpcs: ['https://bad-' + _name, 'https://good'] });
+    providers['https://bad-' + _name] = { ...good, ...bad };
+    providers['https://good'] = good;
+    expect(await checkDepositFunding('0xsender', { value: '1' })).toBe('ok');
+    getChainInfo.mockResolvedValue({ rpcs: ['https://bad-' + _name] });
+    expect(await checkDepositFunding('0xsender', { value: '1' })).toBe('unavailable');
   });
 });

@@ -2,6 +2,7 @@ import { base58 } from '@scure/base';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KeepKeyBitcoinWallet } from './bitcoin-wallet-standard';
 import { KeepKeyTronProvider } from './tron-provider';
+import { stubBrowserEvents } from './test-utils/browserEvents';
 
 vi.mock('./consoleCapture', () => ({ installConsoleCapture: vi.fn() }));
 vi.mock('./pageObserver', () => ({ installPageObserver: vi.fn() }));
@@ -52,6 +53,7 @@ describe('Bitcoin and Tron account invalidation', () => {
 
   it('disconnects both providers only on an empty account event without fetching a replacement', async () => {
     vi.useFakeTimers();
+    stubBrowserEvents();
     const win = Object.assign(new EventTarget(), {
       location: new URL('https://wallet-test.invalid/'),
       navigator: { wallets: { register: vi.fn() } },

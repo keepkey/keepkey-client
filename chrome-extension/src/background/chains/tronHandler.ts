@@ -21,7 +21,7 @@ const TRONGRID_URL = 'https://api.trongrid.io';
 // m/44'/195'/0'/0/0 — standard Tron account 0
 const TRON_ADDRESS_N = [0x80000000 + 44, 0x80000000 + 195, 0x80000000 + 0, 0, 0];
 
-const TRON_NETWORK_ID = 'tron:27Lqcw';
+export const TRON_NETWORK_ID = 'tron:27Lqcw';
 const TRON_CAIP = 'tron:27Lqcw/slip44:195';
 const TRON_PUBKEY_NOTE = 'Tron account 0';
 
@@ -52,7 +52,7 @@ export async function prefetchTronPubkey(): Promise<void> {
   }
 }
 
-async function getTronAddress(foreground = false): Promise<string> {
+export async function getTronAddress(foreground = false): Promise<string> {
   if (cachedAddress) return cachedAddress;
 
   // Persisted pubkey cache — works in watch-only mode.

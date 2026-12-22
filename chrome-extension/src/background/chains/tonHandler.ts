@@ -38,7 +38,7 @@ const TON_ADDRESS_N = [
   0x80000000 + 0, // 0'
 ];
 
-const TON_NETWORK_ID = 'ton:-239';
+export const TON_NETWORK_ID = 'ton:-239';
 const TON_PUBKEY_NOTE = 'TON account 0';
 
 let cachedAddress: string | null = null;

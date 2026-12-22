@@ -101,7 +101,7 @@ const Transaction = ({
     setShowRefreshWarning(true);
   };
 
-  const handleResponse = async (decision: 'accept' | 'reject') => {
+  const handleResponse = async (decision: 'accept' | 'reject', reviewingChanges = false) => {
     try {
       chrome.runtime.sendMessage({ action: 'eth_sign_response', response: { decision, eventId: event.id } });
 
@@ -109,7 +109,9 @@ const Transaction = ({
         await requestStorage.removeEventById(event.id);
         reloadEvents();
       } else if (decision === 'accept') {
-        if (hasDeviceStep) {
+        if (reviewingChanges) {
+          setTransactionInProgress(true);
+        } else if (hasDeviceStep) {
           setAwaitingDeviceApproval(true);
         } else {
           // Config-only flow (e.g. wallet_addEthereumChain). No device
@@ -340,16 +342,18 @@ const Transaction = ({
     );
   }
 
-  // No-device config flow that's been accepted: hide the review form
-  // and the "approve on device" overlay entirely. Render a minimal
-  // "Saving…" state while the background finishes writing the config
-  // and fires signature_complete (which dismisses via onDismiss).
-  if (transactionInProgress && !hasDeviceStep) {
+  // The first decision about changed fees or allowance only requests a fresh report.
+  // Keep the device instructions for the decision that actually signs.
+  if (transactionInProgress) {
     return (
       <Flex direction="column" justify="center" align="center" height="60vh" gap={4}>
         <Spinner size="xl" thickness="4px" color="teal.300" />
         <p style={{ color: 'rgba(255,255,255,0.7)', textAlign: 'center' }}>
-          {event?.type === 'wallet_addEthereumChain' ? 'Saving network configuration…' : 'Processing…'}
+          {hasDeviceStep
+            ? 'Checking changes with KeepKey Desktop…'
+            : event?.type === 'wallet_addEthereumChain'
+              ? 'Saving network configuration…'
+              : 'Processing…'}
         </p>
       </Flex>
     );
@@ -357,8 +361,6 @@ const Transaction = ({
 
   return (
     <div>
-      {transactionInProgress && <Spinner />}
-
       {!awaitingDeviceApproval && renderTransaction()}
 
       {awaitingDeviceApproval && (

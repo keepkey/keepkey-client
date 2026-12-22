@@ -4,6 +4,7 @@ import type { ExecuteSwapParams, SwapQuote, UiAsset } from './types';
 export function swapExecutionParams(from: UiAsset, to: UiAsset, amount: string, quote: SwapQuote): ExecuteSwapParams {
   return {
     quoteId: quote.quoteId,
+    ...(quote.fromEvmAddressIndex != null ? { fromEvmAddressIndex: quote.fromEvmAddressIndex } : {}),
     fromChainId: from.chainId,
     toChainId: to.chainId,
     fromCaip: from.caip || from.asset,

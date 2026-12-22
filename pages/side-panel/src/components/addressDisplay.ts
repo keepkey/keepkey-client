@@ -1,4 +1,6 @@
 import { NETWORK_DISPLAY_NAMES, SOLANA_NETWORK_ID } from './header/headerConstants';
+import { findAssetAccount, findUtxoAccount, matchesAddress } from '@extension/shared';
+import type { ChainAsset } from './portfolio';
 
 export interface AddressRow {
   address?: string;
@@ -6,6 +8,46 @@ export interface AddressRow {
   accountIndex?: number;
   script_type?: string;
   type?: string;
+  networks?: string[];
+}
+
+export interface AssetSelection extends AddressRow {
+  networkId: string;
+  caip?: string;
+}
+
+export interface PanelContextMessage {
+  type: string;
+  state?: number;
+  id?: string;
+  assetContext?: AssetSelection & Partial<ChainAsset> & { nativeCurrency?: { symbol?: string } };
+}
+
+/** Reset transient form input, QR and device feedback when the selection changes. */
+export function selectionKey(asset?: AssetSelection | null) {
+  return JSON.stringify([
+    asset?.networkId,
+    asset?.caip,
+    asset?.note,
+    asset?.accountIndex,
+    asset?.script_type,
+    asset?.address,
+  ]);
+}
+
+// A failed worker write can leave a perfectly valid address for the *last*
+// selection in storage. Never use it for a different asset or account.
+export function matchesSelection(expected: AssetSelection, actual?: AssetSelection | null) {
+  if (!expected?.networkId || actual?.networkId !== expected.networkId) return false;
+  if (expected.caip && expected.caip !== actual.caip) return false;
+  if (expected.note && expected.note !== actual.note) return false;
+  if (expected.script_type && expected.script_type !== actual.script_type) return false;
+  if (expected.accountIndex != null && expected.accountIndex !== actual.accountIndex) return false;
+  return (
+    !expected.address ||
+    expected.networkId.startsWith('bip122:') ||
+    matchesAddress(expected.networkId, expected.address, actual.address)
+  );
 }
 
 export function supportsAddressDisplay(networkId: string, address?: string): boolean {
@@ -30,17 +72,24 @@ export function addressForRow(networkId: string, row?: AddressRow, derived?: str
   return address;
 }
 
+/** The detail page's Copy and explorer actions must agree with Receive.
+ * An explicit account, note or address must match a current wallet row.
+ * An account's master key is never a usable fallback. */
+export function detailAddress(selection: AssetSelection, rows: AddressRow[]): string {
+  return addressForRow(selection.networkId, findAssetAccount(selection, rows));
+}
+
 /** A worker reply can span a network switch. Never pair an out-of-date
  * account reply with a fresh asset, or guess another account on a miss. */
 export function receiveRow(asset: any, row: any) {
   if (!asset?.networkId || !row || !Array.isArray(asset.pubkeys)) return null;
   const utxo = asset.networkId.startsWith('bip122:');
-  if (utxo && (!row.note || !(row.pubkey || row.master) || (asset.note && row.note !== asset.note))) return null;
-  if (!utxo && asset.accountIndex != null && row.accountIndex != null && asset.accountIndex !== row.accountIndex)
-    return null;
-  if (!utxo && !addressForRow(asset.networkId, row)) return null;
+  if (utxo && (!row.note || !(row.pubkey || row.master) || !findUtxoAccount(asset, [row]))) return null;
+  if (!utxo && !detailAddress(asset, [row])) return null;
   const match = asset.pubkeys.find((pk: any) =>
-    utxo ? pk.note === row.note && (pk.pubkey || pk.master) === (row.pubkey || row.master) : pk.address === row.address,
+    utxo
+      ? pk.note === row.note && (pk.pubkey || pk.master) === (row.pubkey || row.master)
+      : matchesAddress(asset.networkId, row.address, pk.address) && !!detailAddress(asset, [pk]),
   );
   return match ?? null;
 }

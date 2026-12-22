@@ -46,6 +46,48 @@ export function describeIssue(
         : 'This transaction may have been sent. Check its status before making another request.',
     );
   }
+  if (isSwap && kind === 'insufficient_swap_balance')
+    return problem(
+      'blocked',
+      'Not enough ETH for the swap and network fee',
+      'This attempt stopped before signing. Check any earlier swap in History, then review the available ETH before entering a new amount.',
+    );
+  if (context === 'quote' && text === 'Desktop cannot guarantee the quoted deposit amount.')
+    return problem(
+      'blocked',
+      'This route needs a Desktop update',
+      'Your Desktop version may reduce the deposit to cover gas. This route requires the exact amount. Choose another route or wait for an updated version of KeepKey Desktop.',
+    );
+  if (isSwap && text === 'Swap not started: another transaction is pending.')
+    return problem(
+      'blocked',
+      'Another transaction is pending',
+      'Nothing was signed. Wait for your pending Ethereum transaction to confirm, then get a new quote.',
+    );
+  if (isSwap && text === 'Swap not started: the ETH balance could not be checked.')
+    return problem(
+      'connection',
+      'ETH balance unavailable',
+      'Nothing was signed. Check your connection, then get a new quote.',
+    );
+  if (context === 'quote' && text === 'The quoted deposit differs from the requested amount.')
+    return problem(
+      'blocked',
+      'Deposit amount mismatch',
+      'Review a new quote before signing. The amount must match exactly.',
+    );
+  if (/KeepKey could not display the unlimited allowance/i.test(text))
+    return problem(
+      'blocked',
+      'Unlimited approval could not be displayed',
+      'Nothing was signed. Start the approval again and choose a spending limit in KeepKey or in the app.',
+    );
+  if (/Vault could not confirm the updated spending limit/i.test(text))
+    return problem(
+      'blocked',
+      'Spending limit could not be verified',
+      'Nothing was signed. Start a new approval in the app and review the token, spender and amount.',
+    );
   if (kind === 'chain_execution_failed') {
     return problem(
       'failed',
@@ -122,7 +164,7 @@ export function describeIssue(
     return problem(
       'blocked',
       'Wallet address missing',
-      'Open the selected network in your wallet to load the account before requesting a quote.',
+      'Unlock your KeepKey in KeepKey Desktop, then enter the amount again to load the account and get a quote.',
     );
   }
   if (

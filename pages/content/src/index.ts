@@ -3,6 +3,7 @@
 import type { WalletMessage } from '../../../chrome-extension/src/injected/types';
 import { requestTimeoutFor } from '../../../chrome-extension/src/injected/requestTimeouts';
 import { installAgentDom } from './agentDom';
+import { connectDevicePose } from './devicePose';
 
 const INJECTION_TIMEOUT = 5000; // 5 seconds
 const MAX_INJECTION_RETRIES = 3;
@@ -439,3 +440,6 @@ chrome.runtime.onMessage.addListener((message: any) => {
 
 // Browser-driving MCP tools (bex_snapshot / bex_click / …) run their DOM work here.
 installAgentDom();
+
+// The page has no pointer listener unless a visible panel opens this port.
+chrome.runtime.onConnect?.addListener(connectDevicePose);

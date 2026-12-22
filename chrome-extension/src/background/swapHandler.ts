@@ -4,6 +4,8 @@ import { withServiceWorkerKeepAlive } from './keepAlive';
 import { getSolanaTwoStepSupport } from './chains/solanaTwoStepApi';
 import { canRequestSolanaSwapReview } from '../../../packages/shared/lib/utils/solanaSwap';
 import { base58 } from '@scure/base';
+import { parseEther } from 'ethers';
+import { checkDepositFunding, checkSwapDeposit } from './swapDepositCheck';
 /**
  * swapHandler — background bridge for the side-panel's native swap UI.
  *
@@ -27,12 +29,77 @@ import { keepKeyApiKeyStorage } from '@extension/storage';
 
 const VAULT_URL = 'http://localhost:1646';
 
+// Vault 1.7.8 replaces an unsigned EVM deposit with balance minus gas when the
+// two exceed the balance, even for a fixed order. Unless Desktop guarantees the
+// amount, `fundedBy` names the mainnet account to check before execution.
+// Keep this attached to the actual quote, never an execute flag.
+const exactDeposits = new Map<string, { binding: string; expires: number; fundedBy?: string }>();
+const nativeDeposit = (caip: string, relay: any) =>
+  /^eip155:\d+\/(?:slip44|native):/i.test(caip) && !!relay?.isDepositChannel;
+const depositBinding = (p: any, relay: any) =>
+  JSON.stringify([
+    p.fromCaip,
+    p.toCaip,
+    p.fromEvmAddressIndex ?? 0,
+    p.amount,
+    !!p.isMax,
+    relay.chainId,
+    relay.to,
+    relay.value,
+    relay.gasLimit,
+    relay.maxFeePerGas,
+  ]);
+
+function authorizeDeposit(p: any, quote: any, fromAddress: string): SwapResponse | undefined {
+  const relay = quote?.relayTx;
+  if (!nativeDeposit(p.fromCaip, relay)) return;
+  const id = quote.quoteId;
+  exactDeposits.delete(id);
+  const signed = [quote.oneClickReview, quote.nearOrderReview].some(
+    review => review && typeof review === 'object' && !Array.isArray(review) && Object.keys(review).length > 0,
+  );
+  const guaranteed = quote.exactEvmDepositValue === true || signed;
+  // ponytail: mainnet only, other chains need their own gas limits and floors.
+  if (!guaranteed && !(/^eip155:1\//i.test(p.fromCaip) && (relay.chainId == null || relay.chainId === 1)))
+    return { ok: false, status: 409, error: 'Desktop cannot guarantee the quoted deposit amount.' };
+  if (
+    typeof id !== 'string' ||
+    !id ||
+    !Number.isSafeInteger(quote.quoteExpiresAt) ||
+    quote.quoteExpiresAt <= Date.now()
+  )
+    return { ok: false, status: 409, error: 'Swap quote expired.' };
+  try {
+    const amount = parseEther(p.amount);
+    if (
+      p.isMax ||
+      amount <= 0n ||
+      typeof relay.value !== 'string' ||
+      !/^(?:\d{1,78}|0x[0-9a-f]{1,64})$/i.test(relay.value) ||
+      BigInt(relay.value) !== amount ||
+      (quote.netFromAmount != null && parseEther(quote.netFromAmount) !== amount) ||
+      (quote.minAmountIn != null && parseEther(quote.minAmountIn) > amount)
+    )
+      throw Error('Deposit mismatch');
+  } catch {
+    return { ok: false, status: 409, error: 'The quoted deposit differs from the requested amount.' };
+  }
+  for (const [key, entry] of exactDeposits)
+    if (entry.expires <= Date.now() || exactDeposits.size >= 32) exactDeposits.delete(key);
+  exactDeposits.set(id, {
+    binding: depositBinding(p, relay),
+    expires: quote.quoteExpiresAt,
+    ...(!guaranteed && { fundedBy: fromAddress }),
+  });
+  return undefined;
+}
+
 export interface SwapResponse {
   ok: boolean;
   status: number;
   data?: any;
   error?: string;
-  kind?: 'broadcast_unknown' | 'user_rejected';
+  kind?: 'broadcast_unknown' | 'user_rejected' | 'insufficient_swap_balance';
 }
 
 const submissionUnknown = (status: number): SwapResponse => ({
@@ -48,6 +115,33 @@ const unavailableBeforeExecution = new Set([
   'Local Solana swap review unavailable',
   'Solana swap review unavailable',
 ]);
+
+// Desktop 1.7.8 throws this exact refusal in buildRelaySwapTx, before signing.
+// Other 502s, including broadcast failures, use the same JSON envelope.
+const displayedEth = String.raw`((?:0|[1-9]\d{0,59})(?:\.\d{0,5}[1-9])?)`;
+const relayBalanceRefusal = new RegExp(
+  String.raw`^Insufficient ETH for Relay transaction: need ${displayedEth} ` +
+    String.raw`\(${displayedEth} value \+ ${displayedEth} gas\), have ${displayedEth}\. ` +
+    String.raw`If you used MAX, your balance may have changed — go back and re-enter MAX with your current balance\.$`,
+);
+
+function isEthBalanceRefusal(body: Record<string, unknown> | undefined, valueWei?: string): boolean {
+  if (typeof valueWei !== 'string' || !/^(?:\d{1,78}|0x[0-9a-fA-F]{1,64})$/.test(valueWei)) return false;
+  if (body?.error !== 'Swap API error' || typeof body.details !== 'string' || Object.keys(body).length !== 2)
+    return false;
+  const match = relayBalanceRefusal.exec(body.details);
+  if (!match) return false;
+  // Desktop truncates each amount to six places independently. The displayed
+  // total can therefore exceed the displayed sum by one unit at most.
+  const [need, value, gas, have] = match.slice(1).map(amount => {
+    const [whole, fraction = ''] = amount.split('.');
+    return BigInt(whole + fraction.padEnd(6, '0'));
+  });
+  const wei = BigInt(valueWei);
+  const unit = 10n ** 12n;
+  if (wei === 0n || value !== wei / unit || have > need) return false;
+  return need === value + gas || (wei % unit !== 0n && need === value + gas + 1n);
+}
 
 function isSolanaTxid(value: unknown): boolean {
   if (typeof value !== 'string' || value.length < 64 || value.length > 88) return false;
@@ -77,7 +171,12 @@ async function getApiKey(): Promise<string | null> {
   }
 }
 
-async function vaultFetch(path: string, init: RequestInit, timeoutMs = 30_000): Promise<SwapResponse> {
+async function vaultFetch(
+  path: string,
+  init: RequestInit,
+  timeoutMs = 30_000,
+  nativeEthValueWei?: string,
+): Promise<SwapResponse> {
   const executing = path.startsWith('/api/v2/swap/execute');
   const apiKey = await getApiKey();
   if (!apiKey) {
@@ -107,6 +206,14 @@ async function vaultFetch(path: string, init: RequestInit, timeoutMs = 30_000): 
     body = text;
   }
   if (!resp.ok) {
+    if (path === '/api/v2/swap/execute' && resp.status === 502 && isEthBalanceRefusal(body, nativeEthValueWei)) {
+      return {
+        ok: false,
+        status: 502,
+        kind: 'insufficient_swap_balance',
+        error: 'Not enough ETH for the swap and network fee. Reduce the amount and get a new quote.',
+      };
+    }
     // Desktop also wraps broadcast errors as 502 Swap API error. A timeout
     // or server failure cannot establish that the provider never submitted.
     if (
@@ -186,18 +293,48 @@ export async function handleSwapMessage(message: any, cachedBalances: any[]): Pr
           amount: p.amount,
           slippageBps: p.slippageBps,
           ...(p.isMax === true ? { isMax: true } : {}),
+          ...(p.fromEvmAddressIndex != null ? { fromEvmAddressIndex: p.fromEvmAddressIndex } : {}),
           feeLevel: p.feeLevel,
           fromAddress,
           toAddress,
         }),
       };
       const request = () => vaultFetch('/api/v2/swap/quote', quoteRequest, foreground ? SIGNING_TIMEOUT_MS : 30_000);
-      return foreground ? withServiceWorkerKeepAlive(request) : request();
+      const result = await (foreground ? withServiceWorkerKeepAlive(request) : request());
+      if (!result.ok) return result;
+      return authorizeDeposit(p, result.data, fromAddress) ?? result;
     }
 
     case 'execute':
       return withServiceWorkerKeepAlive(async () => {
         const params = message.params || {};
+        if (nativeDeposit(params.fromCaip, params.relayTx)) {
+          const checked = exactDeposits.get(params.quoteId);
+          exactDeposits.delete(params.quoteId);
+          if (!checked || Date.now() >= checked.expires || checked.binding !== depositBinding(params, params.relayTx))
+            return { ok: false, status: 409, error: 'Swap quote expired. Review a fresh quote.' };
+          if (checked.fundedBy) {
+            const funding = await checkDepositFunding(checked.fundedBy, params.relayTx);
+            if (funding === 'insufficient')
+              return {
+                ok: false,
+                status: 409,
+                kind: 'insufficient_swap_balance',
+                error: 'Not enough ETH for the swap and network fee. Reduce the amount and get a new quote.',
+              };
+            if (funding !== 'ok')
+              return {
+                ok: false,
+                status: 409,
+                error:
+                  funding === 'pending'
+                    ? 'Swap not started: another transaction is pending.'
+                    : 'Swap not started: the ETH balance could not be checked.',
+              };
+            if (Date.now() >= checked.expires)
+              return { ok: false, status: 409, error: 'Swap quote expired. Review a fresh quote.' };
+          }
+        }
         let twoStep = false;
         if (canRequestSolanaSwapReview(params)) {
           try {
@@ -210,12 +347,20 @@ export async function handleSwapMessage(message: any, cachedBalances: any[]): Pr
             };
           }
         }
+        const nativeEthValueWei =
+          params.fromChainId === 'ethereum' &&
+          params.fromCaip === 'eip155:1/slip44:60' &&
+          params.relayTx?.chainId === 1 &&
+          !params.isMax
+            ? params.relayTx.value
+            : undefined;
         // A lost reply may follow a completed submission. Never redirect,
         // repeat, or downgrade an execution request after choosing a route.
         const result = await vaultFetch(
           twoStep ? '/api/v2/swap/execute-solana-two-step' : '/api/v2/swap/execute',
           { method: 'POST', body: JSON.stringify(params), redirect: 'error' },
           SIGNING_TIMEOUT_MS,
+          nativeEthValueWei,
         );
         const txid = result.data?.txid;
         if (
@@ -233,11 +378,18 @@ export async function handleSwapMessage(message: any, cachedBalances: any[]): Pr
         return result;
       });
 
-    case 'status':
-      return vaultFetch(
+    case 'status': {
+      const result = await vaultFetch(
         `/api/v1/swaps/${encodeURIComponent(message.txid)}?refresh=true${message.rescan === true ? '&rescan=true' : ''}`,
         { method: 'GET', cache: 'no-store' },
       );
+      if (result.ok && result.data && typeof result.data === 'object') {
+        delete result.data.verifiedDepositAmount;
+        if (message.rescan === true)
+          result.data.verifiedDepositAmount = await checkSwapDeposit(result.data, message.txid);
+      }
+      return result;
+    }
 
     case 'history': {
       // Swap history from vault's tracker DB (per device+wallet scope).
@@ -248,7 +400,11 @@ export async function handleSwapMessage(message: any, cachedBalances: any[]): Pr
       if (p.limit != null) qs.set('limit', String(p.limit));
       if (p.offset != null) qs.set('offset', String(p.offset));
       const q = qs.toString();
-      return vaultFetch(`/api/v1/swaps${q ? `?${q}` : ''}`, { method: 'GET' });
+      const result = await vaultFetch(`/api/v1/swaps${q ? `?${q}` : ''}`, { method: 'GET' });
+      if (Array.isArray(result.data?.entries)) {
+        for (const row of result.data.entries) if (row && typeof row === 'object') delete row.verifiedDepositAmount;
+      }
+      return result;
     }
 
     default:

@@ -28,7 +28,10 @@ export interface RelayTxParams {
 }
 
 export interface SwapQuote {
+  // Local selection bound to the Desktop quote. Retain it through review.
+  fromEvmAddressIndex?: number;
   quoteId?: string;
+  quoteExpiresAt?: number; // Desktop quote lease, Unix milliseconds
   expectedOutput: string;
   minimumOutput: string;
   inboundAddress: string;
@@ -48,6 +51,7 @@ export interface SwapQuote {
 }
 
 export interface SwapQuoteParams {
+  fromEvmAddressIndex?: number;
   fromCaip: string;
   toCaip: string;
   amount: string;
@@ -59,6 +63,7 @@ export interface SwapQuoteParams {
 }
 
 export interface ExecuteSwapParams {
+  fromEvmAddressIndex?: number;
   quoteId?: string;
   fromChainId: string;
   toChainId: string;
@@ -109,6 +114,7 @@ export type SwapTrackingStatus =
   | 'refunded';
 
 export interface SwapHistoryRecord {
+  verifiedDepositAmount?: string;
   statusCheck?: { checkedAt: number; error?: 'unavailable' | 'not_found' };
   txid: string;
   status: SwapTrackingStatus;

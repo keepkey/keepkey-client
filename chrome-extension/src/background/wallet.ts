@@ -611,6 +611,19 @@ function walletIdentity(keys: BatchKey[]) {
   return undefined;
 }
 
+/** A new address must belong to the wallet already shown in the panel.
+ * The hardware ID alone cannot distinguish passphrase wallets. */
+export async function isActiveWalletReady(): Promise<boolean> {
+  const generation = walletGeneration;
+  const identity = walletIdentity(state.pubkeys);
+  if (!identity || clearingStorage || !isInitialized() || !state.deviceConnected || state.deviceLocked) return false;
+  const device = await activeDevice();
+  if (!device || device.state !== 'ready' || device.id !== getDeviceId() || generation !== walletGeneration)
+    return false;
+  const rows = await readPubkeyBatch([identity.path], false);
+  return generation === walletGeneration && !clearingStorage && accountKey(rows, identity.path) === identity.key;
+}
+
 /** Passive poll. A cache miss on an unlocked device means the old wallet
  * cannot be verified. Never request foreground access from this check. */
 export async function cachedWalletChanged(): Promise<boolean> {

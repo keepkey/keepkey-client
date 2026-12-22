@@ -1,3 +1,5 @@
+import type { AssetSelection } from '../addressDisplay';
+
 export type ChainFamily = 'evm' | 'utxo' | 'cosmos' | 'other';
 
 export interface NetworkItem {
@@ -37,12 +39,13 @@ export interface CustomEvmNetwork {
 
 export interface NetworkAccountHeaderProps {
   keepkeyState: number | null;
+  showSelection?: boolean;
+  excludedNetworks?: ReadonlySet<string>;
   deviceLocked?: boolean;
   devicePresent: boolean;
-  showAddressCheck?: boolean;
   isRefreshing: boolean;
   onSettingsOpen: () => void;
   onRefresh: () => void;
   onHome?: () => void;
-  onSelectNetwork?: (asset: any) => void;
+  onSelectNetwork?: (asset: AssetSelection) => void;
 }

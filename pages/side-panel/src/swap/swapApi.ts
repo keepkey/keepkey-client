@@ -9,7 +9,7 @@ interface SwapResponse {
   status: number;
   data?: any;
   error?: string;
-  kind?: 'broadcast_unknown' | 'user_rejected';
+  kind?: 'broadcast_unknown' | 'user_rejected' | 'insufficient_swap_balance';
 }
 
 export class SwapExecutionError extends Error {

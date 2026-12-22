@@ -93,11 +93,14 @@ export function SwapReview({
             <div style={{ fontSize: 10, color: T.faint, letterSpacing: '.1em' }}>YOU PAY</div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
               <TokenGlyph asset={from} size={22} />
-              <span className="mono" style={{ fontSize: 16, fontWeight: 600 }}>
+              <span className="mono" style={{ fontSize: 16, fontWeight: 600, overflowWrap: 'anywhere' }}>
                 {amount} {from.symbol}
               </span>
             </div>
-            <div style={{ fontSize: 10, color: T.faint, marginTop: 2 }}>{networkLabelFor(from)}</div>
+            <div style={{ fontSize: 10, color: T.faint, marginTop: 2 }}>
+              {networkLabelFor(from)}
+              {quote.fromEvmAddressIndex != null && ` · Account ${quote.fromEvmAddressIndex}`}
+            </div>
           </div>
           <Icon d={I.chev} size={16} style={{ color: T.faint, flexShrink: 0 }} />
           <div style={{ textAlign: 'right', minWidth: 0 }}>

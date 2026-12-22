@@ -2,7 +2,8 @@
 // presentational: Swap.tsx owns from/to/amount/quote and fetches real quotes.
 import React, { useState } from 'react';
 import type { SwapTheme } from './theme';
-import type { UiAsset, SwapQuote } from './types';
+import type { UiAsset, SwapQuote, SwapHistoryRecord } from './types';
+import { ETH_CAIP, ethSwapAmounts, type EthFunding } from './swapFunding';
 import { Icon, I } from './icons';
 import { TokenButton, PrimaryBtn, IconBtn, fmtCrypto } from './ui';
 import { fonts } from '../styles/tokens';
@@ -15,6 +16,10 @@ export function SwapScreen({
   to,
   amount,
   fromBalance,
+  ethFunding,
+  fundingError,
+  onRefreshFunding,
+  pending,
   quote,
   quoteLoading,
   quoteError,
@@ -34,6 +39,10 @@ export function SwapScreen({
   to: UiAsset;
   amount: string;
   fromBalance?: number;
+  ethFunding?: EthFunding | null;
+  fundingError?: boolean;
+  onRefreshFunding?: () => void;
+  pending?: SwapHistoryRecord | null;
   quote: SwapQuote | null;
   quoteLoading: boolean;
   quoteError: string | null;
@@ -53,8 +62,11 @@ export function SwapScreen({
   const out = quote ? parseFloat(quote.expectedOutput) : 0;
   const rate = quote && parseFloat(amount) > 0 ? out / parseFloat(amount) : 0;
   const uncertain = execError?.kind === 'broadcast_unknown';
+  const needsBalance = from.caip === ETH_CAIP && !ethFunding;
+  const budget = ethFunding && ethSwapAmounts(ethFunding, amount);
+  const balanceBlocked = needsBalance || budget?.invalid || budget?.tooHigh;
   const validAmount = Number.isFinite(parseFloat(amount)) && parseFloat(amount) > 0;
-  const canReview = !uncertain && !!quote && !quoteLoading && !quoteError && validAmount;
+  const canReview = !execError && !balanceBlocked && !!quote && !quoteLoading && !quoteError && validAmount;
 
   return (
     <div
@@ -96,8 +108,30 @@ export function SwapScreen({
 
       {execError && (
         <div style={{ marginBottom: 12 }}>
-          <RequestNotice context="swap" error={execError} kind={execError.kind} onClose={onDismissError} />
+          <RequestNotice
+            context="swap"
+            error={execError}
+            kind={execError.kind}
+            onClose={uncertain ? undefined : onDismissError}
+          />
         </div>
+      )}
+      {pending && onHistory && !uncertain && (
+        <button
+          type="button"
+          onClick={onHistory}
+          style={{
+            marginBottom: 12,
+            padding: '10px 12px',
+            borderRadius: 10,
+            textAlign: 'left',
+            color: T.accent,
+            background: T.accentDim,
+            fontSize: 12,
+            cursor: 'pointer',
+          }}>
+          {pending.fromAmount} {pending.fromSymbol} → {pending.toSymbol} in progress · Check status
+        </button>
       )}
 
       <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -114,14 +148,18 @@ export function SwapScreen({
             <span style={{ letterSpacing: '.14em', textTransform: 'uppercase' }}>You pay</span>
             {fromBalance !== undefined && (
               <span>
-                Balance: <span className="mono">{fmtCrypto(fromBalance)}</span> {from.symbol}
+                {ethFunding ? `Account ${ethFunding.accountIndex} · ` : 'Balance: '}
+                <span className="mono">{ethFunding?.balance ?? fmtCrypto(fromBalance)}</span> {from.symbol}
               </span>
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <input
               value={amount}
-              onChange={e => onAmount(e.target.value.replace(/[^0-9.]/g, ''))}
+              onChange={e => {
+                const value = e.target.value;
+                if (/^\d*\.?\d*$/.test(value)) onAmount(value);
+              }}
               inputMode="decimal"
               placeholder="0.0"
               style={{
@@ -143,29 +181,29 @@ export function SwapScreen({
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
               <div style={{ display: 'flex', gap: 6 }}>
                 {['50%', 'Max'].map(p => {
-                  const apply = () => onAmount((fromBalance * (p === 'Max' ? 1 : 0.5)).toFixed(6));
+                  const value = budget
+                    ? p === 'Max'
+                      ? budget.max
+                      : budget.half
+                    : (fromBalance * (p === 'Max' ? 1 : 0.5)).toFixed(6);
+                  const disabled = value === '0';
                   return (
-                    <span
+                    <button
                       key={p}
-                      onClick={apply}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          apply();
-                        }
-                      }}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => onAmount(value)}
                       style={{
                         padding: '2px 8px',
                         borderRadius: 999,
                         background: T.chip,
                         color: T.dim,
-                        cursor: 'pointer',
+                        cursor: disabled ? 'default' : 'pointer',
+                        opacity: disabled ? 0.5 : 1,
                         fontSize: 12,
                       }}>
                       {p}
-                    </span>
+                    </button>
                   );
                 })}
               </div>
@@ -221,6 +259,27 @@ export function SwapScreen({
       </div>
 
       {/* Route / errors */}
+      {!uncertain && from.caip === ETH_CAIP && (
+        <div
+          role="status"
+          style={{
+            marginTop: 10,
+            fontSize: 12,
+            color: fundingError || budget?.tooHigh || budget?.invalid || budget?.max === '0' ? T.warn : T.dim,
+          }}>
+          {fundingError
+            ? 'Could not refresh the ETH balance. Check your connection and try again.'
+            : !ethFunding
+              ? 'Checking ETH balance…'
+              : budget?.invalid
+                ? 'Enter an ETH amount with up to 18 decimal places.'
+                : budget?.tooHigh && execError?.kind !== 'insufficient_swap_balance'
+                  ? `Not enough ETH for the swap and network fee. Leave an estimated ${ethFunding.swapReserve} ETH for gas.`
+                  : budget?.max === '0'
+                    ? `Account ${ethFunding.accountIndex} has no ETH left after the estimated gas reserve of ${ethFunding.swapReserve} ETH. To use another account, open Swap from that account.`
+                    : `Max leaves an estimated ${ethFunding.swapReserve} ETH for gas.`}
+        </div>
+      )}
       {quoteError ? (
         <div style={{ marginTop: 10 }}>
           <RequestNotice error={quoteError} context="quote" />
@@ -305,7 +364,11 @@ export function SwapScreen({
         <PrimaryBtn T={T} onClick={onHistory} icon={<Icon d={I.clock} size={14} />}>
           View swap history
         </PrimaryBtn>
-      ) : !quote && !quoteLoading && validAmount ? (
+      ) : fundingError && onRefreshFunding ? (
+        <PrimaryBtn T={T} onClick={onRefreshFunding} icon={<Icon d={I.refresh} size={14} />}>
+          Refresh ETH balance
+        </PrimaryBtn>
+      ) : !balanceBlocked && !quote && !quoteLoading && validAmount ? (
         <PrimaryBtn T={T} onClick={onRefreshQuote} icon={<Icon d={I.refresh} size={14} />}>
           Get a new quote
         </PrimaryBtn>

@@ -53,7 +53,9 @@ const accountKeys = [
   'keepkey-evm-address',
   'keepkey-asset-context',
 ];
-const extraAddress = dev => ({ solana: dev.repeat(44), tron: 'T' + dev.repeat(33), ton: 'UQ' + dev.repeat(46) });
+// Keep the synthetic Solana address distinct from substrings of the TON address.
+const extraAddress = dev => ({ solana: dev.repeat(43) + 's', tron: 'T' + dev.repeat(33), ton: 'UQ' + dev.repeat(46) });
+const solAddress = (dev, index) => (index === 1 ? (dev === 'A' ? 'C' : 'D').repeat(44) : extraAddress(dev).solana);
 const synthetic = dev => ({
   'keepkey-api-key': auth,
   keepkey_client_pubkeys: { deviceInfo: devInfo(dev), version: '1.0.0', pubkeys: [keyRow(dev)], timestamp: Date.now() },
@@ -102,6 +104,7 @@ function harness({
   denyFeatures = false,
   failKeysOnce = false,
   extraChains = false,
+  cachedSolanaAccounts = [0],
 } = {}) {
   let device = dev,
     overlay = false,
@@ -264,7 +267,16 @@ function harness({
       return json({ pubkeys: [current] });
     }
     if (extraChains && path.startsWith('/addresses/') && path !== '/addresses/eth') {
-      const row = extraAddress(device)[path.split('/').at(-1)];
+      let row = extraAddress(device)[path.split('/').at(-1)];
+      if (path === '/addresses/solana') {
+        // Desktop caches this route separately from the ETH batch. An
+        // unlocked device can still return 423 on a cached-only read.
+        const index = body.address_n?.[2] - H;
+        if (index !== 0 && index !== 1) return json({ error: 'unexpected test account' }, 400);
+        if (access === 'cached' && !cachedSolanaAccounts.includes(index))
+          return json({ code: 'DEVICE_ACCESS_REQUIRED' }, 423);
+        row = solAddress(device, index);
+      }
       if (row) {
         if (extraWait && device === 'A') await extraWait;
         return json({ address: row });
@@ -462,6 +474,125 @@ await check('Boot on A with an existing watch cache', async h => {
   assert((await h.status()).a, 'A missing on cold start');
   assert.equal(h.display().length, 0);
 });
+// Two accounts in one watch-only wallet. Keep account zero first in the
+// cache so a fallback to the first native balance or pubkey is detectable.
+const secondAddress = '0x' + 'ef'.repeat(20);
+const tokenCaip = networkId + '/erc20:0x' + '45'.repeat(20);
+function twoAccounts() {
+  const storage = synthetic('A');
+  storage.keepkey_client_pubkeys.pubkeys.push({
+    ...keyRow('A'),
+    note: 'Ethereum account 1',
+    networks: [networkId],
+    address: secondAddress,
+    accountIndex: 1,
+    addressNList: [H + 44, H + 60, H + 1, 0, 0],
+  });
+  const cache = storage['keepkey-portfolio-cache'];
+  cache.fingerprint = [address('A'), secondAddress].sort().join('|');
+  const native = { ...cache.balances[0], isNative: true, priceUsd: '3000' };
+  const token = { ...native, caip: tokenCaip, isNative: false, token: true, priceUsd: '1' };
+  cache.balances = [
+    native,
+    { ...native, address: secondAddress, balance: '2' },
+    { ...token, balance: '70' },
+    { ...token, address: secondAddress, balance: '237' },
+  ];
+  return { connected: false, storage };
+}
+await check(
+  'Account 1 resolves its own receive address and native balance',
+  async h => {
+    await h.boot();
+    const result = await h.call({ type: 'SET_ASSET_CONTEXT', asset: { networkId, caip: networkId, accountIndex: 1 } });
+    assert.equal(result?.address, secondAddress);
+    assert.equal(result?.balance, '2');
+    assert.equal((await h.call({ type: 'GET_PUBKEY_CONTEXT' }))?.pubkeyContext?.address, secondAddress);
+    assert.equal(h.display().length, 0);
+  },
+  twoAccounts(),
+);
+await check(
+  'Token selection preserves its account and never borrows the native balance or price',
+  async h => {
+    await h.boot();
+    const asset = { networkId, caip: tokenCaip, token: true, address: secondAddress };
+    const result = await h.call({ type: 'SET_ASSET_CONTEXT', asset });
+    assert.equal(result?.balance, '237');
+    assert.equal(result?.priceUsd, '1');
+    assert.equal((await h.call({ type: 'GET_PUBKEY_CONTEXT' }))?.pubkeyContext?.address, secondAddress);
+    const missing = await h.call({ type: 'SET_ASSET_CONTEXT', asset: { ...asset, caip: tokenCaip + '99' } });
+    assert(!missing?.error);
+    const stored = (await h.call({ type: 'GET_ASSET_CONTEXT' }))?.assets;
+    assert.equal(stored?.caip, tokenCaip + '99');
+    assert.equal(stored?.balance, undefined);
+    assert.equal(stored?.priceUsd, undefined);
+  },
+  twoAccounts(),
+);
+await check(
+  'Conflicting selectors leave the current account unchanged',
+  async h => {
+    await h.boot();
+    const asset = { networkId, caip: networkId, address: secondAddress, accountIndex: 0 };
+    assert(denied(await h.call({ type: 'SET_ASSET_CONTEXT', asset })));
+    assert.equal((await h.call({ type: 'GET_ASSET_CONTEXT' }))?.assets?.address, address('A'));
+    assert.equal(h.events.filter(m => m.type === 'ASSET_CONTEXT_UPDATED').length, 0);
+  },
+  twoAccounts(),
+);
+await check(
+  'Missing RPC settings preserve the committed read-only account without claiming Send is ready',
+  async h => {
+    await h.boot();
+    const chain = 'eip155:877777';
+    const asset = { networkId: chain, caip: chain + '/slip44:60', accountIndex: 1 };
+    const result = await h.call({ type: 'SET_ASSET_CONTEXT', asset });
+    assert(result?.error);
+    assert.equal(result?.assetContext?.networkId, chain);
+    assert.equal((await h.call({ type: 'GET_PUBKEY_CONTEXT' }))?.pubkeyContext?.address, secondAddress);
+    assert.equal(h.storage['web3-provider'].networkId, networkId);
+  },
+  twoAccounts(),
+);
+{
+  const btc = 'bip122:000000000019d6689c085ae165831e93';
+  const caip = btc + '/slip44:0';
+  const storage = synthetic('A');
+  const paths = [0, 1].map(index => ({
+    note: 'Bitcoin account ' + index + ' Native Segwit (Bech32)',
+    script_type: 'p2wpkh',
+    networks: [btc],
+    pubkey: 'fixture-key-' + index,
+    type: 'xpub',
+  }));
+  storage.keepkey_client_pubkeys.pubkeys.push(...paths);
+  const cache = storage['keepkey-portfolio-cache'];
+  cache.fingerprint = [address('A'), ...paths.map(row => row.pubkey)].sort().join('|');
+  cache.balances = paths.map(({ pubkey }, i) => ({
+    pubkey,
+    networkId: btc,
+    isNative: true,
+    caip,
+    balance: String(i + 1),
+  }));
+  await check(
+    'Two Bitcoin native Segwit paths use the selected account for Receive and Send amounts',
+    async h => {
+      await h.boot();
+      const asset = { networkId: btc, caip, note: paths[1].note, script_type: 'p2wpkh', accountIndex: 1 };
+      const result = await h.call({ type: 'SET_ASSET_CONTEXT', asset });
+      assert.equal(result?.balance, '2');
+      assert.equal((await h.call({ type: 'GET_PUBKEY_CONTEXT' }))?.pubkeyContext?.pubkey, paths[1].pubkey);
+      assert(denied(await h.call({ type: 'SET_ASSET_CONTEXT', asset: { ...asset, accountIndex: 0 } })));
+      const global = await h.call({ type: 'SET_ASSET_CONTEXT', asset: cache.balances[1] });
+      assert.equal(global?.note, paths[1].note);
+      assert.equal(global?.accountIndex, 1);
+      assert.equal(h.display().length, 0);
+    },
+    { connected: false, storage },
+  );
+}
 await check(
   'Stored A, initial boot B returns B only',
   async h => {
@@ -983,6 +1114,196 @@ await check(
 
 {
   const solana = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
+  const sol = { networkId: solana, caip: solana + '/slip44:501', symbol: 'SOL' };
+  const cold = { extraChains: true, cachedSolanaAccounts: [] };
+  const receive = (asset = sol) => ({ type: 'SET_ASSET_CONTEXT', forReceive: true, asset });
+  const reads = h => h.called.filter(c => c.path === '/addresses/solana');
+  const foreground = h => reads(h).filter(c => c.access === 'foreground');
+  const checkDerivation = (h, index = 0) => {
+    const calls = foreground(h);
+    assert.equal(calls.length, 1, 'expected a single user-initiated Solana address read');
+    assert.deepEqual(calls[0].body.address_n, [H + 44, H + 501, H + index, H]);
+    assert.equal(calls[0].body.show_display ?? false, false, 'Receive must not initiate Show on KeepKey');
+  };
+  // Receive checks both GETs against the committed selection. A late
+  // prefetch alone can populate the wallet while leaving the asset empty.
+  const checkReceive = async (h, asset, index = 0, dev = 'A') => {
+    const result = await h.call(receive(asset));
+    assert(!result?.error, result?.error);
+    const stored = (await h.call({ type: 'GET_ASSET_CONTEXT' }))?.assets;
+    const chosen = (await h.call({ type: 'GET_PUBKEY_CONTEXT' }))?.pubkeyContext;
+    const expected = solAddress(dev, index);
+    for (const ctx of [result, stored]) {
+      assert.equal(ctx?.networkId, asset.networkId);
+      assert.equal(ctx.caip, asset.caip);
+      assert.equal(ctx.address, expected, 'missing or incorrect SOL address');
+      assert.equal(ctx.accountIndex, index);
+      assert(
+        ctx.pubkeys?.some(pk => pk.address === expected && pk.accountIndex === index),
+        'missing SOL asset row',
+      );
+    }
+    assert.equal(chosen?.address, expected, 'incorrect SOL Receive row');
+    assert.equal(chosen.accountIndex, index);
+    assert.equal(chosen.note, 'Solana account ' + index);
+  };
+  await check(
+    'Cold SOL cache leaves ETH usable and derives only on an explicit Receive action',
+    async h => {
+      await h.boot();
+      assert.equal((await h.call({ type: 'GET_PUBKEY_CONTEXT' })).pubkeyContext.address, address('A'));
+      const detail = await h.call({ type: 'SET_ASSET_CONTEXT', asset: sol });
+      assert.equal(detail?.networkId, solana);
+      assert.equal((await h.call({ type: 'GET_PUBKEY_CONTEXT' })).pubkeyContext, null);
+      assert(
+        reads(h).some(c => c.access === 'cached'),
+        'missing passive SOL probe',
+      );
+      assert.equal(foreground(h).length, 0);
+      await checkReceive(h, detail);
+      await checkReceive(h, sol);
+      checkDerivation(h);
+    },
+    cold,
+  );
+  await check(
+    'SPL, Solana devnet and SOL use one account while retaining their own asset IDs',
+    async h => {
+      await h.boot();
+      const devnet = 'solana:EtWTRABZaYq6iMfeYKA7Kzv3HTKFbW7R';
+      await checkReceive(h, { networkId: solana, caip: solana + '/spl:' + 'E'.repeat(44), token: true });
+      await checkReceive(h, { networkId: devnet, caip: devnet + '/slip44:501' });
+      await checkReceive(h, sol);
+      checkDerivation(h);
+    },
+    cold,
+  );
+  await check(
+    'Late SOL prefetch repairs the empty selection on Receive without asking the device again',
+    async h => {
+      const release = h.holdExtra();
+      await h.boot();
+      const detail = await h.call({ type: 'SET_ASSET_CONTEXT', asset: sol });
+      assert.equal(detail.pubkeys.length, 0);
+      release();
+      await pause(40);
+      await checkReceive(h, detail);
+      assert.equal(foreground(h).length, 0);
+    },
+    { extraChains: true },
+  );
+  for (const index of [0, 1]) {
+    const storage = synthetic('A');
+    storage['keepkey-accounts-by-network'] = { [solana]: [0, 1] };
+    await check(
+      'SOL Receive resolves account ' + index + ' when only the other account is warm',
+      async h => {
+        await h.boot();
+        const rows = (await h.call({ type: 'GET_PUBKEYS_FOR_NETWORK', networkId: solana })).pubkeys;
+        assert.deepEqual(
+          rows.map(row => row.accountIndex),
+          [1 - index],
+        );
+        const target = index === 0 ? sol : { ...sol, accountIndex: index, note: 'Solana account 1' };
+        await checkReceive(h, target, index);
+        checkDerivation(h, index);
+      },
+      { extraChains: true, cachedSolanaAccounts: [1 - index], storage },
+    );
+  }
+  for (const condition of ['locked', 'unplugged']) {
+    await check(
+      'Cold SOL Receive waits for a deliberate retry after the device was ' + condition,
+      async h => {
+        await h.boot();
+        const blocked = await h.call(receive());
+        assert(!blocked?.address && !blocked?.assetContext?.address);
+        h.lock(false);
+        h.connect(true);
+        await h.tick();
+        assert.equal(foreground(h).length, 0);
+        await checkReceive(h, sol);
+        checkDerivation(h);
+      },
+      { ...cold, locked: condition === 'locked', connected: condition !== 'unplugged' },
+    );
+  }
+  const quotes = h => h.called.filter(c => c.path === '/api/v2/swap/quote');
+  const quote = toCaip => ({
+    type: 'SWAP_REQUEST',
+    action: 'quote',
+    params: { fromCaip: 'eip155:1/slip44:60', toCaip, amount: '0.01', fromAddress: address('A') },
+  });
+  await check(
+    'Swap quote after a locked start reads the missing SOL address once unlocked',
+    async h => {
+      await h.boot();
+      h.lock(true);
+      await h.tick();
+      const denied = await h.call(quote(sol.caip));
+      assert(denied?.ok === false && /no receive address/i.test(denied.error), 'locked quote proceeded');
+      assert.equal(foreground(h).length, 0, 'locked device was asked for an address');
+      h.lock(false);
+      await h.tick();
+      await h.call(quote(sol.caip));
+      await h.call(quote(sol.caip));
+      checkDerivation(h);
+      assert.deepEqual(
+        quotes(h).map(c => c.body.toAddress),
+        [extraAddress('A').solana, extraAddress('A').solana],
+      );
+    },
+    cold,
+  );
+  await check(
+    'Untrusted senders cannot use a swap quote to read a SOL address',
+    async h => {
+      await h.boot();
+      for (const sender of invalid) await h.call(quote(sol.caip), sender);
+      assert.equal(foreground(h).length, 0);
+    },
+    cold,
+  );
+  await check(
+    'Untrusted senders cannot initiate a foreground SOL Receive request',
+    async h => {
+      await h.boot();
+      for (const sender of invalid) {
+        assert(denied(await h.call(receive(), sender)), 'untrusted SOL Receive request accepted');
+      }
+      assert.equal(foreground(h).length, 0);
+      assert.equal((await h.call({ type: 'GET_ASSET_CONTEXT' })).assets.address, address('A'));
+    },
+    cold,
+  );
+  for (const change of ['device', 'passphrase', 'cleared selection']) {
+    await check(
+      'Discard a late SOL Receive response after ' +
+        (change === 'cleared selection' ? 'clearing the selection' : 'a ' + change + ' switch'),
+      async h => {
+        await h.boot();
+        const release = h.holdExtra();
+        const pending = h.call(receive());
+        await pause();
+        checkDerivation(h);
+        if (change === 'cleared selection') await h.call({ type: 'CLEAR_ASSET_CONTEXT' });
+        else h.change('B');
+        // A passphrase change must be detected even before the next poll.
+        if (change === 'device') await h.tick();
+        release();
+        const stale = await pending;
+        for (const snapshot of [stale, h.events, h.storage, await h.call({ type: 'GET_APP' })]) {
+          assert(!JSON.stringify(snapshot).includes(solAddress('A', 0)), 'late SOL A address escaped');
+        }
+        if (change === 'cleared selection') assert.equal((await h.call({ type: 'GET_ASSET_CONTEXT' })).assets, null);
+        else {
+          if (change === 'passphrase') await h.tick();
+          await checkReceive(h, sol, 0, 'B');
+        }
+      },
+      { ...cold, fixedId: change === 'passphrase' ? 'A' : null },
+    );
+  }
   for (const dev of ['A', 'B']) {
     const saved = synthetic('B');
     delete saved['keepkey-evm-address'];

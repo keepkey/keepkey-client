@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
   VStack,
-  HStack,
   Box,
   Flex,
   Text,
@@ -18,7 +17,9 @@ import {
 } from '@chakra-ui/react';
 import { ArrowUpIcon, ArrowDownIcon, CopyIcon, CheckIcon, ExternalLinkIcon, RepeatIcon } from '@chakra-ui/icons';
 import { AssetIcon } from './AssetIcon';
-import { SpinningDevice } from './SpinningDevice';
+import { assetHolding } from './portfolio';
+import { deriveReceiveAddress, detailAddress } from './addressDisplay';
+import { KeepKeyDevice } from './KeepKeyDevice';
 import { KNOWN_EVM_CHAINS, EVM_NATIVE_GAS } from './header/headerConstants';
 import { getExplorerAddressUrl, getExplorerTxUrl } from '@extension/shared';
 import { Tokens } from './Tokens';
@@ -32,6 +33,8 @@ interface AssetDetailProps {
   onSend: () => void;
   onReceive: () => void;
   onSwap?: () => void;
+  deviceView?: boolean;
+  followCursor?: boolean;
 }
 
 // Hive account breakdown → label/value rows for the detail page. Zero lines are
@@ -55,10 +58,13 @@ function hiveHoldingRows(hh: any): Array<[string, string]> {
   return rows;
 }
 
-const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetailProps) => {
-  const [address, setAddress] = useState<string>('');
+const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap, deviceView, followCursor }: AssetDetailProps) => {
+  // Key the result to its originating context. A network change must hide
+  // the old address in that render, before any effects or worker replies.
+  const [resolved, setResolved] = useState<{ selection: typeof asset; address: string } | null>(null);
+  const address = resolved && resolved.selection === asset ? resolved.address : '';
+  const loadingAddress = resolved?.selection !== asset;
   const [hasCopied, setHasCopied] = useState(false);
-  const [loadingAddress, setLoadingAddress] = useState(false);
   const [events, setEvents] = useState<any[]>([]);
   const [eventsLoading, setEventsLoading] = useState(true);
   const toast = useToast();
@@ -69,24 +75,7 @@ const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetail
   // has no swap route yet — gate only Swap off.
   const noSwap = asset.networkId === 'hive:beeab0de';
 
-  // Fallback: cached Pioneer balance for non-EVM or while loading
-  const chainBalances = balances.filter(b => b.networkId === asset.networkId);
-  const nativeBalances = chainBalances.filter(b => b.isNative === true);
-  const cachedBalance =
-    nativeBalances.length > 0
-      ? nativeBalances.reduce((acc, b) => acc + parseFloat(b.balance || '0'), 0)
-      : parseFloat(chainBalances.find(b => b.caip?.startsWith(asset.networkId))?.balance || '0');
-
-  const cachedUsdValue = chainBalances.reduce((sum, b) => sum + parseFloat(b.valueUsd || '0'), 0);
-  const cachedPriceUsd = nativeBalances[0] ? parseFloat(nativeBalances[0].priceUsd || '0') : 0;
-
-  // Render from the cached aggregate (sum across accounts) so the detail page
-  // matches the dashboard exactly. GET_EVM_BALANCE still fires below to refresh
-  // the cache (per-account write-back + BALANCES_UPDATED); SidePanel passes the
-  // refreshed balances back down, so this stays fresh AND consistent.
-  const totalBalance = cachedBalance;
-  const totalUsdValue = cachedUsdValue;
-  const priceUsd = cachedPriceUsd;
+  const { quantity: totalBalance, value: totalUsdValue, price: priceUsd } = assetHolding(asset, balances);
 
   // Build icon URL
   const iconUrl = asset.icon || `https://api.keepkey.info/coins/${btoa(asset.caip || '').replace(/=+$/, '')}.png`;
@@ -111,61 +100,39 @@ const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetail
   // Avalanche).
   const showNetworkBadge = !!gasAsset && !!networkName && gasAsset.name !== networkName;
 
-  // Fetch address and live balance when asset changes
   useEffect(() => {
-    // UTXO chains: pubkey-list rows have empty .address and Pioneer's
-    // /portfolio response stuffs the xpub into b.address (line ~439 in
-    // background/index.ts), so falling back to asset.pubkeys[0].address
-    // or asset.address would surface either nothing or an unusable
-    // xpub string in the address bar / explorer link. Derive the real
-    // receive address via GET_UTXO_ADDRESS using the asset's note +
-    // script_type (which the header / SET_ASSET_CONTEXT enrichment
-    // both populate).
-    if (isUtxo && asset.networkId) {
-      setLoadingAddress(true);
-      chrome.runtime.sendMessage(
-        {
-          type: 'GET_UTXO_ADDRESS',
-          networkId: asset.networkId,
-          scriptType: asset.script_type,
-          note: asset.note,
-        },
-        response => {
-          if (response?.address) setAddress(response.address);
-          else setAddress('');
-          setLoadingAddress(false);
-        },
-      );
-      return;
-    }
-
-    const accountAddress = asset.pubkeys?.[0]?.address || asset.address || '';
-    if (accountAddress) {
-      setAddress(accountAddress);
-    } else if (asset.networkId) {
-      setLoadingAddress(true);
-      chrome.runtime.sendMessage({ type: 'GET_PUBKEYS_FOR_NETWORK', networkId: asset.networkId }, response => {
-        const resolved = response?.pubkeys?.[0]?.address || response?.pubkeys?.[0]?.master || '';
-        if (resolved) setAddress(resolved);
-        setLoadingAddress(false);
-        // EVM: refresh the cache for the resolved account so detail + dashboard
-        // stay fresh even when the address was resolved asynchronously here.
-        if (isEvm && resolved) {
-          chrome.runtime.sendMessage({ type: 'GET_EVM_BALANCE', networkId: asset.networkId, address: resolved });
+    let current = true;
+    setHasCopied(false);
+    const resolveAddress = async (): Promise<string> => {
+      if (!asset.networkId) return '';
+      // An xpub is not a receive address. Derive the exact UTXO path by note.
+      if (isUtxo) return deriveReceiveAddress(asset.networkId, asset);
+      const rows =
+        asset.pubkeys ??
+        (
+          await chrome.runtime.sendMessage({
+            type: 'GET_PUBKEYS_FOR_NETWORK',
+            networkId: asset.networkId,
+          })
+        )?.pubkeys;
+      return Array.isArray(rows) ? detailAddress(asset, rows) : '';
+    };
+    void resolveAddress()
+      .catch(() => '')
+      .then(address => {
+        if (!current) return;
+        setResolved({ selection: asset, address });
+        if (isEvm && address) {
+          // The worker updates the cache and broadcasts BALANCES_UPDATED.
+          void chrome.runtime
+            .sendMessage({ type: 'GET_EVM_BALANCE', networkId: asset.networkId, address })
+            .catch(() => {});
         }
       });
-      return;
-    }
-
-    // For EVM chains, fire a fresh RPC balance for this account. We don't read
-    // the response — the background writes the live value back into the cached
-    // row (keyed by address) and pushes BALANCES_UPDATED, so SidePanel re-sends
-    // refreshed `balances` down and this page (which renders from the cached
-    // aggregate) updates in lockstep with the dashboard.
-    if (isEvm && accountAddress) {
-      chrome.runtime.sendMessage({ type: 'GET_EVM_BALANCE', networkId: asset.networkId, address: accountAddress });
-    }
-  }, [asset.networkId, asset.address, asset.pubkeys?.[0]?.address, asset.note, asset.script_type, isEvm, isUtxo]);
+    return () => {
+      current = false;
+    };
+  }, [asset, isEvm, isUtxo]);
 
   // Load activity events filtered by networkId
   useEffect(() => {
@@ -189,12 +156,15 @@ const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetail
     loadEvents();
   }, [asset.networkId]);
 
-  const handleCopy = () => {
-    if (address) {
-      navigator.clipboard.writeText(address);
+  const handleCopy = async () => {
+    if (!address) return;
+    try {
+      await navigator.clipboard.writeText(address);
       setHasCopied(true);
       toast({ title: 'Address copied!', status: 'success', duration: 2000 });
       setTimeout(() => setHasCopied(false), 2000);
+    } catch {
+      toast({ title: 'Copy failed', status: 'error', isClosable: true });
     }
   };
 
@@ -226,12 +196,11 @@ const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetail
 
   return (
     <Flex direction="column" h="100%" minH={0}>
-      {/* Asset identity + holding (design: "Asset detail").
-          The spinning-device hero that used to sit here was ~200px of chrome on
-          a screen that exists to describe one asset, and it pushed the holding,
-          address, tabs and list into the lower half. The design puts the
-          identity and the number first, left-aligned. The device still fronts
-          Welcome, Connect and signing, where it is the subject. */}
+      {deviceView && (
+        <Box flexShrink={0} sx={{ '& .kk-device-hero': { width: 'min(64%, 216px, 28vh)' } }}>
+          <KeepKeyDevice hero networkId={asset.networkId} followCursor={followCursor} />
+        </Box>
+      )}
       <Box px={2} pt={3} pb={1} flexShrink={0}>
         <Flex align="center" gap={3} mb={4}>
           <AssetIcon src={iconUrl} symbol={displaySymbol} size={32} />
@@ -255,10 +224,10 @@ const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetail
 
         <Text className="kk-eyebrow">Holding</Text>
         <Text className="kk-numeral" fontSize="34px" lineHeight="1.1" mt="6px" color="kk.text">
-          <DustAmount value={totalBalance} /> {displaySymbol}
+          {totalBalance === null ? '—' : <DustAmount value={totalBalance} />} {displaySymbol}
         </Text>
         <Flex gap={3} mt="6px" className="mono" fontSize="13px">
-          <Text color="kk.dim">{formatUsd(totalUsdValue)}</Text>
+          <Text color="kk.dim">{totalUsdValue === null ? '—' : formatUsd(totalUsdValue)}</Text>
           {priceUsd > 0 && <Text color="kk.faint">@ {formatUsd(priceUsd)}</Text>}
         </Flex>
       </Box>
@@ -409,7 +378,11 @@ const AssetDetail = ({ asset, balances, onSend, onReceive, onSwap }: AssetDetail
                 together so Chakra's positional indexing stays in sync. */}
             {!isUtxoNetwork && (
               <TabPanel p={0}>
-                <Tokens asset={{ ...asset, address }} networkId={asset.networkId} />
+                <Tokens
+                  key={asset.networkId + ':' + address}
+                  asset={{ ...asset, address }}
+                  networkId={asset.networkId}
+                />
               </TabPanel>
             )}
 

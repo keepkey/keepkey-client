@@ -5,10 +5,9 @@
 // side panel a popover anchored under the header has nowhere to go — a sheet
 // gets the full width for rows and keeps the header readable behind it.
 //
-// Exit is two-phase (state → animate → unmount) so the close animation is
-// actually seen; `onClose` fires after the sheet has travelled.
-import React, { useCallback, useEffect, useState } from 'react';
-import { Box, Flex, IconButton, Text } from '@chakra-ui/react';
+// On close, keep the sheet mounted until its exit animation finishes.
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Box, Flex, FocusLock, IconButton, Text } from '@chakra-ui/react';
 import { CloseIcon } from '@chakra-ui/icons';
 import { tokens, motion } from '../../styles/tokens';
 
@@ -27,6 +26,7 @@ interface BottomSheetProps {
 }
 
 export const BottomSheet = ({ isOpen, title, onClose, children }: BottomSheetProps) => {
+  const closeButton = useRef<HTMLButtonElement>(null);
   const [mounted, setMounted] = useState(isOpen);
   const [leaving, setLeaving] = useState(false);
 
@@ -74,44 +74,54 @@ export const BottomSheet = ({ isOpen, title, onClose, children }: BottomSheetPro
         background="rgba(0,0,0,.55)"
         animation={leaving ? `kk-fade-out ${EXIT_MS}ms ease both` : `kk-fade-in ${motion.fast} ease both`}
       />
-      <Flex
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        position="fixed"
-        left={0}
-        right={0}
-        bottom={0}
-        zIndex={1601}
-        maxHeight="74vh"
-        direction="column"
-        background={tokens.surface}
-        border={`1px solid ${tokens.lineHi}`}
-        borderBottom={0}
-        borderRadius="16px 16px 0 0"
-        boxShadow="0 -24px 60px rgba(0,0,0,.5)"
-        animation={
-          leaving ? `kk-sheet-out ${EXIT_MS}ms ${motion.easeExit} both` : `kk-sheet-in 320ms ${motion.ease} both`
-        }>
-        <Box width="36px" height="4px" borderRadius="2px" background={tokens.line3} margin="10px auto 0" flex="none" />
-        <Flex alignItems="center" justifyContent="space-between" padding="12px 18px 6px" flex="none">
-          <Text fontSize="15px" fontWeight={500}>
-            {title}
-          </Text>
-          <IconButton
-            aria-label="Close"
-            title="Close"
-            onClick={close}
-            variant="ghost"
-            size="sm"
-            borderRadius="8px"
-            icon={<CloseIcon boxSize="10px" />}
+      <FocusLock restoreFocus initialFocusRef={closeButton}>
+        <Flex
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          position="fixed"
+          left={0}
+          right={0}
+          bottom={0}
+          zIndex={1601}
+          maxHeight="74vh"
+          direction="column"
+          background={tokens.surface}
+          border={`1px solid ${tokens.lineHi}`}
+          borderBottom={0}
+          borderRadius="16px 16px 0 0"
+          boxShadow="0 -24px 60px rgba(0,0,0,.5)"
+          animation={
+            leaving ? `kk-sheet-out ${EXIT_MS}ms ${motion.easeExit} both` : `kk-sheet-in 320ms ${motion.ease} both`
+          }>
+          <Box
+            width="36px"
+            height="4px"
+            borderRadius="2px"
+            background={tokens.line3}
+            margin="10px auto 0"
+            flex="none"
           />
+          <Flex alignItems="center" justifyContent="space-between" padding="12px 18px 6px" flex="none">
+            <Text fontSize="15px" fontWeight={500}>
+              {title}
+            </Text>
+            <IconButton
+              ref={closeButton}
+              aria-label="Close"
+              title="Close"
+              onClick={close}
+              variant="ghost"
+              size="sm"
+              borderRadius="8px"
+              icon={<CloseIcon boxSize="10px" />}
+            />
+          </Flex>
+          <Box overflow="auto" minHeight={0} padding="4px 10px 12px">
+            {children}
+          </Box>
         </Flex>
-        <Box overflow="auto" minHeight={0} padding="4px 10px 12px">
-          {children}
-        </Box>
-      </Flex>
+      </FocusLock>
     </>
   );
 };

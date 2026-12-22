@@ -32,7 +32,7 @@ const Settings = () => {
     toast({
       title: response?.success ? 'Active Vault wallet loaded' : 'Couldn’t load the active wallet',
       description: response?.success
-        ? 'Use Show on KeepKey to compare your receive address.'
+        ? 'Open Receive and select Show on KeepKey to compare your address.'
         : 'Connect and unlock your KeepKey in Vault, then try again.',
       status: response?.success ? 'success' : 'warning',
       duration: 5000,
@@ -218,6 +218,12 @@ const Settings = () => {
 
   return (
     <VStack spacing={4}>
+      <VStack align="stretch" w="100%" spacing={1}>
+        <Text fontWeight="semibold">KeepKey Client {chrome.runtime.getManifest().version}</Text>
+        <Text fontSize="sm" color="kk.dim">
+          For supported ERC-20 approvals, review the spending limit in this panel before continuing to Desktop.
+        </Text>
+      </VStack>
       <VStack align="stretch" w="100%" spacing={2}>
         <Button
           variant="keycapSecondary"

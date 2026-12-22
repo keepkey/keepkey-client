@@ -1,17 +1,29 @@
-import { Box, Flex, Text, Spinner, VStack, useToast, IconButton, Image } from '@chakra-ui/react';
+import { Box, Button, Flex, Text, Spinner, VStack, useToast, IconButton, Image } from '@chakra-ui/react';
 import { CopyIcon, CheckIcon, ChevronDownIcon } from '@chakra-ui/icons';
 import React, { useEffect, useState } from 'react';
 import { loadReceiveQr } from './receiveQr';
 import BottomSheet from './v2/BottomSheet';
 import { getChainDisplayName } from './chainDisplay';
 import { AssetIcon } from './AssetIcon';
-import { addressForRow, deriveReceiveAddress, receiveRow } from './addressDisplay';
+import {
+  addressForRow,
+  deriveReceiveAddress,
+  matchesSelection,
+  receiveRow,
+  selectionKey,
+  type AssetSelection,
+  type PanelContextMessage,
+} from './addressDisplay';
+import type { ChainAsset } from './portfolio';
 import { ShowAddress } from './ShowAddress';
+
+type ReceiveAsset = ChainAsset & { contractAddress?: string };
 
 interface ReceiveProps {
   onClose: () => void;
-  balances?: any[];
+  balances?: ReceiveAsset[];
   devicePresent: boolean;
+  expectedAsset: AssetSelection | null;
 }
 
 // A selection change disposes every callback belonging to the previous
@@ -19,7 +31,7 @@ interface ReceiveProps {
 export function Receive(props: ReceiveProps) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
-    const listener = (message: any, sender: chrome.runtime.MessageSender) => {
+    const listener = (message: PanelContextMessage, sender: chrome.runtime.MessageSender) => {
       if (sender.id !== chrome.runtime.id || sender.tab) return;
       if (message?.type === 'ASSET_CONTEXT_UPDATED' || message?.type === 'ASSET_CONTEXT_CLEARED') {
         setRevision(previous => previous + 1);
@@ -28,20 +40,23 @@ export function Receive(props: ReceiveProps) {
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, []);
-  return <ReceiveContent key={revision} {...props} />;
+  const key = revision + selectionKey(props.expectedAsset);
+  return <ReceiveContent key={key} {...props} />;
 }
 
-function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
+function ReceiveContent({ balances = [], devicePresent, expectedAsset }: ReceiveProps) {
   const [isAssetSheetOpen, setIsAssetSheetOpen] = useState(false);
   const [assetContext, setAssetContext] = useState<any>(null);
   const [pubkeyContext, setPubkeyContext] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState('');
+  const [mismatched, setMismatched] = useState<Set<string>>(() => new Set());
   const [addressByNote, setAddressByNote] = useState<Record<string, string>>({});
   const toast = useToast();
   const pubkeys: any[] = assetContext?.pubkeys ?? [];
   const addressForPubkey = (row: any) => addressForRow(assetContext?.networkId, row, addressByNote[row?.note]);
   const selectedAddress = addressForPubkey(pubkeyContext);
+  const unsafe = mismatched.has(selectedAddress);
 
   useEffect(() => {
     let current = true;
@@ -51,11 +66,11 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
           chrome.runtime.sendMessage({ type: 'GET_ASSET_CONTEXT' }),
           chrome.runtime.sendMessage({ type: 'GET_PUBKEY_CONTEXT' }),
         ]);
-        if (!current || !ctx?.assets?.networkId) return;
+        if (!current || !expectedAsset || !matchesSelection(expectedAsset, ctx?.assets)) return;
         const asset = ctx.assets;
+        setAssetContext(asset);
         const selected = receiveRow(asset, account?.pubkeyContext);
         if (!selected) return;
-        setAssetContext(asset);
         setPubkeyContext(selected);
         if (asset.networkId.startsWith('bip122:')) {
           // Several BTC accounts use the same script type. Resolve by note
@@ -77,7 +92,7 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
     return () => {
       current = false;
     };
-  }, []);
+  }, [expectedAsset]);
 
   const handleAccountSelect = (pubkey: any) => {
     if (!pubkeys.includes(pubkey)) return;
@@ -86,7 +101,7 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
   };
 
   const copyToClipboard = async () => {
-    if (!selectedAddress) return;
+    if (!selectedAddress || unsafe) return;
     try {
       await navigator.clipboard.writeText(selectedAddress);
       setCopied(selectedAddress);
@@ -117,8 +132,8 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
   const getAddressType = (pubkey: any, index: number) => {
     if (!pubkey) return `Account ${index}`;
 
-    let accountNum: number | string | null = null;
-    if (pubkey.note) {
+    let accountNum: number | string | null = pubkey.accountIndex ?? null;
+    if (accountNum === null && pubkey.note) {
       const match = pubkey.note.match(/account\s*(\d+)/i);
       if (match) accountNum = match[1];
     }
@@ -129,7 +144,7 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
     }
     if (accountNum === null) accountNum = index;
 
-    const rawScriptType = pubkey.script_type || pubkey.scriptType;
+    const rawScriptType = assetContext?.networkId?.startsWith('bip122:') && (pubkey.script_type || pubkey.scriptType);
     const stLabel = rawScriptType ? SCRIPT_TYPE_LABELS[rawScriptType.toLowerCase()] : null;
     return stLabel ? `Account ${accountNum} · ${stLabel}` : `Account ${accountNum}`;
   };
@@ -142,29 +157,31 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
     );
   }
 
-  if (!assetContext) {
-    return (
-      <Flex align="center" justify="center" minHeight="200px">
-        <Text color="kk.dim" textAlign="center">
-          No matching wallet address is available. Close Receive and select the account again.
-        </Text>
-      </Flex>
-    );
-  }
-
   // A successful write emits ASSET_CONTEXT_UPDATED, remounting this view
   // with only the new network's addresses. Never carry a prior QR forward.
-  const handleTokenSelect = async (token: any) => {
+  const handleTokenSelect = async (token: ReceiveAsset) => {
     setLoading(true);
-    const sameNetwork = token.networkId === assetContext.networkId;
-    const merged = {
-      ...token,
-      accountIndex:
-        token.accountIndex ?? (sameNetwork ? (pubkeyContext?.accountIndex ?? assetContext.accountIndex) : undefined),
-    };
+    // A balance can belong to a different account from the one being
+    // viewed. Only the current wallet selection can supply account fields.
+    const account = token.networkId === assetContext?.networkId ? pubkeyContext : undefined;
+    const merged =
+      token === assetContext
+        ? token
+        : {
+            ...token,
+            address: addressForRow(token.networkId, account) || undefined,
+            pubkey: undefined,
+            pubkeys: undefined,
+            balance: undefined,
+            balances: undefined,
+            valueUsd: undefined,
+            accountIndex: account?.accountIndex,
+            note: account?.note,
+            script_type: account?.script_type,
+          };
     try {
-      const response = await chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset: merged });
-      if (response?.networkId === token.networkId) return;
+      const response = await chrome.runtime.sendMessage({ type: 'SET_ASSET_CONTEXT', asset: merged, forReceive: true });
+      if (matchesSelection(merged, response?.assetContext ?? response)) return;
     } catch {
       // A missing reply cannot establish which account to display.
     }
@@ -172,103 +189,134 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
     setLoading(false);
   };
 
-  return (
-    // Top-aligned, not vertically centred: `justify="center"` on a full-height
-    // column pushed the selector into the middle of the panel with a ~600px
-    // void above it.
-    <VStack spacing={4} align="stretch" p={4} h="full" overflowY="auto">
-      {/* Asset selector — a bottom sheet, not a Menu. The popover opened over
-          the QR it was meant to describe (KEEPKEY_STYLE.md §0). */}
-      {balances.length > 0 &&
-        (() => {
-          // Dedup by CAIP so tokens that share a ticker but live on different
-          // chains (or different contracts within the same chain) don't
-          // collapse. Deduping by `symbol` alone let e.g. bridged vs native
-          // USDC collapse into one entry and could land a user on a QR for the
-          // wrong asset.
-          const keyFor = (t: any): string =>
-            t.caip || `${t.networkId || ''}|${t.contractAddress || ''}|${t.symbol || ''}`;
-          const seen = new Set<string>();
-          const uniqueTokens = balances.reduce((acc: any[], token) => {
-            const k = keyFor(token);
-            if (!seen.has(k)) {
-              seen.add(k);
-              acc.push(token);
-            }
-            return acc;
-          }, []);
+  const picker =
+    balances.length > 0 &&
+    (() => {
+      // Dedup by CAIP so tokens that share a ticker but live on different
+      // chains (or different contracts within the same chain) don't
+      // collapse. Deduping by `symbol` alone let e.g. bridged vs native
+      // USDC collapse into one entry and could land a user on a QR for the
+      // wrong asset.
+      const keyFor = (t: Partial<ReceiveAsset>): string =>
+        t.caip || `${t.networkId || ''}|${t.contractAddress || ''}|${t.symbol || ''}`;
+      const seen = new Set<string>();
+      const uniqueTokens = balances.reduce((acc: ReceiveAsset[], token) => {
+        const k = keyFor(token);
+        if (!seen.has(k)) {
+          seen.add(k);
+          acc.push(token);
+        }
+        return acc;
+      }, []);
 
-          return (
-            <Box w="full">
-              <Flex
-                as="button"
-                onClick={() => setIsAssetSheetOpen(true)}
-                w="full"
-                alignItems="center"
-                gap={3}
-                py={3}
-                px={1}
-                borderBottom="1px solid"
-                borderColor="kk.lineHi"
-                background="transparent"
-                cursor="pointer"
-                textAlign="left"
-                _hover={{ bg: 'kk.bg2' }}>
-                <AssetIcon src={assetContext?.icon} symbol={assetContext?.symbol} size={28} />
-                <Box flex={1} minW={0}>
-                  <Text fontSize="14px" fontWeight={500} color="kk.text" isTruncated>
-                    {assetContext?.name}
-                  </Text>
-                  <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
-                    {assetContext?.symbol}
-                    {assetContext?.networkId ? ` · ${getChainDisplayName(assetContext.networkId)}` : ''}
-                  </Text>
-                </Box>
-                <ChevronDownIcon color="kk.faint" />
-              </Flex>
+      return (
+        <Box w="full">
+          <Flex
+            as="button"
+            type="button"
+            aria-label="Choose receive asset"
+            onClick={() => setIsAssetSheetOpen(true)}
+            w="full"
+            alignItems="center"
+            gap={3}
+            py={3}
+            px={1}
+            borderBottom="1px solid"
+            borderColor="kk.lineHi"
+            background="transparent"
+            cursor="pointer"
+            textAlign="left"
+            _hover={{ bg: 'kk.bg2' }}>
+            <AssetIcon src={assetContext?.icon} symbol={assetContext?.symbol} size={28} />
+            <Box flex={1} minW={0}>
+              <Text fontSize="14px" fontWeight={500} color="kk.text" isTruncated>
+                {assetContext?.name || 'Choose asset'}
+              </Text>
+              <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
+                {assetContext?.symbol}
+                {assetContext?.networkId ? ` · ${getChainDisplayName(assetContext.networkId)}` : ''}
+              </Text>
+            </Box>
+            <ChevronDownIcon color="kk.faint" />
+          </Flex>
 
-              <BottomSheet isOpen={isAssetSheetOpen} title="Receive on" onClose={() => setIsAssetSheetOpen(false)}>
-                {uniqueTokens.map(token => {
-                  const chainName = getChainDisplayName(token.networkId);
-                  const isSelected = keyFor(token) === keyFor(assetContext || {});
-                  return (
-                    <Flex
-                      key={keyFor(token)}
-                      alignItems="center"
-                      gap={3}
-                      width="100%"
-                      px={2}
-                      py={3}
-                      borderRadius="10px"
-                      cursor="pointer"
-                      _hover={{ bg: 'kk.surfaceHi' }}
-                      onClick={() => {
-                        handleTokenSelect(token);
-                        setIsAssetSheetOpen(false);
-                      }}>
-                      <AssetIcon src={token.icon} symbol={token.symbol} size={28} />
-                      <Box flex={1} minW={0}>
-                        <Text fontSize="14px" fontWeight={500} color={isSelected ? 'kk.accent' : 'kk.text'} isTruncated>
-                          {token.name}
-                        </Text>
-                        {/* Chain qualifier is what makes these rows distinct:
+          <BottomSheet isOpen={isAssetSheetOpen} title="Receive on" onClose={() => setIsAssetSheetOpen(false)}>
+            {uniqueTokens.map(token => {
+              const chainName = getChainDisplayName(token.networkId);
+              const isSelected = keyFor(token) === keyFor(assetContext || {});
+              return (
+                <Flex
+                  as="button"
+                  type="button"
+                  textAlign="left"
+                  aria-pressed={isSelected}
+                  key={keyFor(token)}
+                  alignItems="center"
+                  gap={3}
+                  width="100%"
+                  px={2}
+                  py={3}
+                  borderRadius="10px"
+                  cursor="pointer"
+                  _hover={{ bg: 'kk.surfaceHi' }}
+                  onClick={() => {
+                    handleTokenSelect(token);
+                    setIsAssetSheetOpen(false);
+                  }}>
+                  <AssetIcon src={token.icon} symbol={token.symbol} size={28} />
+                  <Box flex={1} minW={0}>
+                    <Text fontSize="14px" fontWeight={500} color={isSelected ? 'kk.accent' : 'kk.text'} isTruncated>
+                      {token.name}
+                    </Text>
+                    {/* Chain qualifier is what makes these rows distinct:
                             native ETH on Ethereum / Arbitrum / Optimism / Base
                             shares a name, ticker and logo (§5). */}
-                        <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
-                          {token.symbol}
-                          {chainName && chainName !== 'Unknown' ? ` · ${chainName}` : ''}
-                        </Text>
-                      </Box>
-                      {isSelected && <CheckIcon boxSize={3} color="kk.accent" />}
-                    </Flex>
-                  );
-                })}
-              </BottomSheet>
-            </Box>
-          );
-        })()}
+                    <Text fontSize="11px" color="kk.faint" className="mono" mt="2px" isTruncated>
+                      {token.symbol}
+                      {chainName && chainName !== 'Unknown' ? ` · ${chainName}` : ''}
+                    </Text>
+                  </Box>
+                  {isSelected && <CheckIcon boxSize={3} color="kk.accent" />}
+                </Flex>
+              );
+            })}
+          </BottomSheet>
+        </Box>
+      );
+    })();
 
-      {selectedAddress ? (
+  // A cold Desktop cache can lack an account even on a supported chain.
+  // Keep the selector usable, without showing a QR or a previous address.
+  if (!assetContext || !pubkeyContext) {
+    return (
+      <VStack spacing={4} align="stretch" p={4}>
+        {picker}
+        <Box role="status" py={6} textAlign="center">
+          <Text fontWeight={600}>Address unavailable</Text>
+          <Text mt={2} color="kk.dim" fontSize="sm">
+            {expectedAsset?.networkId.startsWith('solana:')
+              ? 'Connect and unlock your KeepKey in Desktop, then try again to load this Solana address.'
+              : 'Open this account in KeepKey Desktop, then try again or choose another asset.'}
+          </Text>
+        </Box>
+        {assetContext && (
+          <Button variant="outline" onClick={() => handleTokenSelect(assetContext)}>
+            Try again
+          </Button>
+        )}
+      </VStack>
+    );
+  }
+
+  return (
+    <VStack spacing={4} align="stretch" p={4} h="full" overflowY="auto">
+      {picker}
+
+      {unsafe ? (
+        <Text color="kk.bad" role="alert">
+          Address mismatch. Do not use this address.
+        </Text>
+      ) : selectedAddress ? (
         <ReceiveQr key={selectedAddress} address={selectedAddress} logo={assetContext.icon} />
       ) : (
         <Text color="kk.dim" role="status">
@@ -373,6 +421,8 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
               networkId={assetContext.networkId}
               row={pubkeyContext}
               address={selectedAddress}
+              accountLabel={getAddressType(pubkeyContext, pubkeys.indexOf(pubkeyContext))}
+              onMismatch={address => setMismatched(previous => new Set(previous).add(address))}
               devicePresent={devicePresent}
             />
           )}
@@ -381,8 +431,8 @@ function ReceiveContent({ balances = [], devicePresent }: ReceiveProps) {
             icon={copied && copied === selectedAddress ? <CheckIcon /> : <CopyIcon />}
             variant="ghost"
             color={copied && copied === selectedAddress ? 'kk.good' : 'kk.dim'}
-            isDisabled={!selectedAddress}
-            size="sm"
+            isDisabled={!selectedAddress || unsafe}
+            size="md"
             onClick={copyToClipboard}
           />
         </Flex>

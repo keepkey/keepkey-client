@@ -345,6 +345,15 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
     }
   }
 
+  return readSolanaAccount(accountIndex, foreground, session);
+}
+
+async function readSolanaAccount(
+  accountIndex: number,
+  foreground: boolean,
+  session: number,
+  accept?: (address: string) => Promise<boolean>,
+): Promise<string> {
   const sdk = wallet.getSdk();
   const address_n = solanaAddressN(accountIndex);
   const result = await readFromVault(sdk, '/addresses/solana', { address_n }, foreground);
@@ -354,13 +363,15 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
   if (!address || typeof address !== 'string') {
     throw createProviderRpcError(-32603, 'Vault returned invalid Solana address');
   }
+  if (accept && !(await accept(address))) throw new Error('Solana account changed during Receive.');
+  assertSolanaSession(session);
 
   cachedAddresses.set(accountIndex, address);
 
   // Persist to the shared pubkey cache so future watch-only sessions have it.
   try {
     await wallet.addPubkey({
-      note,
+      note: solanaNote(accountIndex),
       networks: [SOLANA_NETWORK_ID],
       type: 'address',
       address,
@@ -377,6 +388,32 @@ async function getSolanaAddress(accountIndex = 0, foreground = false): Promise<s
 
   assertSolanaSession(session);
   return address;
+}
+
+/** Called only for an explicit Receive selection. A cached-only prefetch can
+ * miss even on an unlocked device. Rebuild the public wallet row, not just
+ * the signing handler's in-memory address, before committing the selection. */
+export async function loadSolanaReceiveAccount(
+  selection: { accountIndex?: number; note?: string; address?: string },
+  isCurrent: () => boolean,
+): Promise<void> {
+  const session = solanaSession;
+  const index = selection.accountIndex ?? Number(selection.note?.match(/^Solana account (\d+)$/)?.[1] ?? 0);
+  if (!Number.isInteger(index) || index < 0 || index >= 0x80000000) return;
+  if (selection.note && selection.note !== solanaNote(index)) return;
+  if (selection.address && selection.accountIndex == null && !selection.note) return;
+  const saved = await accountsByNetworkStorage.getAccounts(SOLANA_NETWORK_ID);
+  if (!saved.includes(index) || !(await wallet.isActiveWalletReady()) || !isCurrent()) return;
+  assertSolanaSession(session);
+  const existing = () => wallet.getPubkeys(SOLANA_NETWORK_ID).find(pk => pk.note === solanaNote(index));
+  if (existing()?.address) return;
+  await readSolanaAccount(index, true, session, async address => {
+    if (address.length > 44 || base58Decode(address).length !== 32) return false;
+    if (selection.address && selection.address !== address) return false;
+    if (!isCurrent() || !(await wallet.isActiveWalletReady())) return false;
+    const current = existing()?.address;
+    return isCurrent() && (!current || current === address);
+  });
 }
 
 /**

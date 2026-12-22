@@ -7,8 +7,19 @@ import { Spinner } from '@chakra-ui/react';
 import { T, SWAP_KEYFRAMES, colorForSymbol } from './theme';
 import type { SwapAsset, UiAsset, SwapQuote, SwapHistoryRecord, SwapTrackingStatus } from './types';
 import { swapExecutionParams } from './swapExecution';
+import { ETH_CAIP, ethSwapAmounts, fetchEthFunding, type EthFunding } from './swapFunding';
+import type { AssetSelection } from '../components/addressDisplay';
+import type { BalanceRow } from '../components/portfolio';
 import { canRequestSolanaSwapReview } from '../../../../packages/shared/lib/utils/solanaSwap';
-import { fetchSwapAssets, fetchSwapQuote, executeSwap, fetchSwapStatus, type SwapExecutionError } from './swapApi';
+import { parseAccountIndex } from '@extension/shared';
+import {
+  fetchSwapAssets,
+  fetchSwapQuote,
+  executeSwap,
+  fetchSwapStatus,
+  fetchSwapHistory,
+  type SwapExecutionError,
+} from './swapApi';
 import { RequestNotice } from '../approval/RequestIssue';
 import { SwapScreen } from './SwapScreen';
 import { SwapReview } from './SwapReview';
@@ -46,14 +57,37 @@ const DEFAULT_OUTPUT: Record<string, string> = {
   ton: 'ETH.ETH',
 };
 
-type Screen = 'loading' | 'load-error' | 'input' | 'review' | 'history' | 'submitting' | 'submitted';
+type Screen = 'loading' | 'load-error' | 'input' | 'review' | 'history' | 'checking' | 'submitting' | 'submitted';
 
-export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initialFromCaip?: string }) {
+const isTerminal = (s?: SwapTrackingStatus) => s === 'completed' || s === 'failed' || s === 'refunded';
+
+async function refreshPortfolio() {
+  try {
+    await chrome.runtime.sendMessage({ type: 'REFRESH_ALL_BALANCES' });
+  } catch {
+    // A portfolio refresh cannot change the outcome of a submitted swap.
+  }
+}
+
+export function Swap({
+  onClose,
+  initialFrom,
+  balances,
+  balancesLoading,
+}: {
+  onClose: () => void;
+  initialFrom: AssetSelection | null;
+  balances: BalanceRow[];
+  balancesLoading: boolean;
+}) {
+  const initialFromCaip = initialFrom?.caip;
   const [screen, setScreen] = useState<Screen>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [assets, setAssets] = useState<UiAsset[]>([]);
-  const [balances, setBalances] = useState<any[]>([]);
-  const [balancesLoading, setBalancesLoading] = useState(true);
+  const [pending, setPending] = useState<SwapHistoryRecord | null>(null);
+  const [ethFunding, setEthFunding] = useState<EthFunding | null>(null);
+  const [fundingError, setFundingError] = useState(false);
+  const [fundingRevision, setFundingRevision] = useState(0);
 
   const [from, setFrom] = useState<UiAsset | null>(null);
   const [to, setTo] = useState<UiAsset | null>(null);
@@ -85,7 +119,8 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   statusRef.current = status;
   const [reloadTick, setReloadTick] = useState(0);
 
-  // Load assets + balances on mount (and on Retry).
+  // Use the parent portfolio's live wallet snapshot instead of keeping the
+  // balance from the first time this drawer opened.
   useEffect(() => {
     let cancelled = false;
     setScreen('loading');
@@ -105,22 +140,25 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
         }
       }
     })();
-    // balances (best-effort, for from-balance + Max)
-    setBalancesLoading(true);
-    try {
-      chrome.runtime.sendMessage({ type: 'GET_APP_BALANCES' }, (resp: any) => {
-        if (cancelled) return;
-        if (resp?.balances) setBalances(resp.balances);
-        setBalancesLoading(false);
-      });
-    } catch {
-      if (!cancelled) setBalancesLoading(false);
-    }
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadTick]);
+
+  useEffect(() => {
+    if (screen !== 'input') return;
+    let current = true;
+    void fetchSwapHistory({ limit: 20 })
+      .then(rows => {
+        if (current) setPending(rows.find(row => row.txid && !isTerminal(row.status)) ?? null);
+      })
+      .catch(() => {
+        /* Missing history is not proof a previous submission failed. */
+      });
+    return () => {
+      current = false;
+    };
+  }, [screen]);
 
   // swap-asset caip → held amount + USD. Drives the FROM picker's "only what you
   // own" filter and per-row balance display. Keyed by the swap asset's caip so
@@ -141,25 +179,25 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       });
     };
     for (const b of balances) {
-      const amt = parseFloat(b?.balance ?? b?.amount ?? '0');
-      const usd = parseFloat(b?.valueUsd ?? b?.balanceUsd ?? '0');
+      const amt = Number(b.balance ?? b.amount ?? 0);
+      const usd = Number(b.valueUsd ?? 0);
       // Normalize CAIP keys (EVM token contracts arrive checksummed or
       // lowercased depending on source) so a token asset matches its balance.
-      if (b?.caip) accumulate(byCaip, b.caip.toLowerCase(), amt, usd);
+      if (b?.caip) accumulate(byCaip, b.caip.startsWith('eip155:') ? b.caip.toLowerCase() : b.caip, amt, usd);
       // Native rows (isNative true, or a row with a networkId but no caip) key by chain.
       const net: string = b?.networkId || (b?.caip ? String(b.caip).split('/')[0] : '');
-      if (net && (b?.isNative ?? !b?.caip)) accumulate(nativeByNet, net.toLowerCase(), amt, usd);
+      if (net && (b?.isNative ?? !b?.caip)) accumulate(nativeByNet, net, amt, usd);
     }
     const out = new Map<string, { amount: number; usd: number }>();
     for (const a of assets) {
       if (!a.caip) continue;
-      let bal = byCaip.get(a.caip.toLowerCase());
+      let bal = byCaip.get(a.caip.startsWith('eip155:') ? a.caip.toLowerCase() : a.caip);
       if (!bal) {
         // Native iff the CAIP is a native asset path — NOT merely "has no
         // contractAddress field" (token assets may omit it), which would let a
         // token wrongly inherit its chain's native balance and look swappable.
         const isNative = a.caip.includes('/slip44:') || a.caip.includes('/native:');
-        if (isNative) bal = nativeByNet.get(a.caip.split('/')[0].toLowerCase());
+        if (isNative) bal = nativeByNet.get(a.caip.split('/')[0]);
       }
       if (bal && bal.amount > 0) out.set(a.caip, bal);
     }
@@ -189,18 +227,50 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
     setTo(defTo);
   }, [assets, balanceByCaip, balancesLoading, from, to, initialFromCaip]);
 
-  const fromBalance = useMemo<number | undefined>(() => {
-    if (!from?.caip) return undefined;
-    return balanceByCaip.get(from.caip)?.amount;
-  }, [from, balanceByCaip]);
+  const nativeEth = from?.caip === ETH_CAIP;
+  const ethSelection = initialFrom?.networkId === 'eip155:1' ? initialFrom : null;
+  const ethIndex = parseAccountIndex(ethSelection?.note, ethSelection?.accountIndex);
+  const ethAddress = ethSelection?.address;
+  useEffect(() => {
+    let current = true;
+    setEthFunding(null);
+    setFundingError(false);
+    if (!nativeEth) return;
+    void fetchEthFunding(ethIndex, ethAddress).then(funding => {
+      if (!current) return;
+      setEthFunding(funding);
+      setFundingError(!funding);
+    });
+    return () => {
+      current = false;
+    };
+  }, [nativeEth, ethIndex, ethAddress, fundingRevision]);
+
+  const source = nativeEth ? ethFunding : null;
+  const ethAmounts = source && ethSwapAmounts(source, amount);
+  const blocked = nativeEth && (!source || !!ethAmounts?.tooHigh || !!ethAmounts?.invalid);
+  const fromBalance = nativeEth
+    ? source
+      ? Number(source.balance)
+      : undefined
+    : balanceByCaip.get(from?.caip ?? '')?.amount;
+  const refreshFunding = () => {
+    setEthFunding(null);
+    setFundingError(false);
+    setFundingRevision(n => n + 1);
+  };
+  const edit = () => {
+    if (execError?.kind !== 'broadcast_unknown') setExecError(null);
+    setQuote(null);
+    setQuoteReload(t => t + 1);
+  };
 
   // Debounced quote whenever from/to/amount change.
   useEffect(() => {
     const seq = ++quoteSeq.current;
-    setExecError(current => (current?.kind === 'broadcast_unknown' ? current : null));
     if (!from?.caip || !to?.caip) return;
     const amt = parseFloat(amount);
-    if (!Number.isFinite(amt) || amt <= 0) {
+    if (blocked || execError || !Number.isFinite(amt) || amt <= 0) {
       setQuote(null);
       setQuoteError(null);
       setQuoteLoading(false);
@@ -214,10 +284,13 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           fromCaip: from.caip!,
           toCaip: to.caip!,
           amount,
+          ...(source && { fromAddress: source.address, fromEvmAddressIndex: source.accountIndex }),
           slippageBps: 300,
         });
         if (seq !== quoteSeq.current) return;
-        setQuote(q);
+        if (!q?.expectedOutput || !Number.isFinite(Number(q.expectedOutput)) || Number(q.expectedOutput) <= 0)
+          throw Error('Invalid swap quote');
+        setQuote({ ...q, fromEvmAddressIndex: source?.accountIndex });
         setQuoteLoading(false);
       } catch (e: any) {
         if (seq !== quoteSeq.current) return;
@@ -227,12 +300,12 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       }
     }, 600);
     return () => clearTimeout(handle);
-  }, [from, to, amount, quoteReload]);
+  }, [from, to, amount, quoteReload, blocked, source, execError]);
 
   const flip = () => {
     setFrom(to);
     setTo(from);
-    setQuote(null);
+    edit();
   };
 
   const pickAsset = (a: UiAsset) => {
@@ -243,39 +316,70 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
       if (from && a.caip === from.caip) setFrom(to);
       setTo(a);
     }
-    setQuote(null);
+    edit();
     setPickerSide(null);
+  };
+
+  // Check the lease at both clicks. Desktop still enforces its own deadline.
+  const expired = () => {
+    if (quote?.quoteExpiresAt == null || quote.quoteExpiresAt > Date.now()) return false;
+    setQuote(null);
+    setQuoteError('Swap quote expired');
+    setScreen('input');
+    return true;
   };
 
   // "Review Swap" → confirmation stage (no device interaction yet).
   const goToReview = () => {
-    if (!from || !to || !quote || execError?.kind === 'broadcast_unknown') return;
+    if (!from || !to || !quote || blocked || quoteLoading || execError || expired()) return;
     setExecError(null);
     setScreen('review');
   };
 
   // Confirm on the review screen → headless execute (drives the device to sign).
   const executing = useRef(false);
+  const preflight = useRef(0);
+  useEffect(
+    () => () => {
+      preflight.current++;
+    },
+    [ethAddress, ethIndex],
+  );
   const confirm = async () => {
-    if (!from || !to || !quote || executing.current) return;
+    if (!from || !to || !quote || blocked || execError || executing.current || expired()) return;
     executing.current = true;
-    setExecError(null);
-    setSubmittedFrom(from);
-    setSubmittedTo(to);
-    setSubmittedAmount(amount);
-    setScreen('submitting');
-    const params = swapExecutionParams(from, to, amount, quote);
     try {
+      if (source) {
+        const id = ++preflight.current;
+        setScreen('checking');
+        const current = await fetchEthFunding(source.accountIndex, source.address);
+        if (id !== preflight.current) return;
+        if (!current || ethSwapAmounts(current, amount).tooHigh) {
+          setQuote(null);
+          setEthFunding(current);
+          setFundingError(!current);
+          setScreen('input');
+          return;
+        }
+        if (expired()) return;
+      }
+      setSubmittedFrom(from);
+      setSubmittedTo(to);
+      setSubmittedAmount(amount);
+      setScreen('submitting');
+      const params = swapExecutionParams(from, to, amount, quote);
       const result = await executeSwap(params);
       setSubmittedAt(Date.now());
       setTxid(result.txid);
       setStatus(null);
       setScreen('submitted');
+      void refreshPortfolio();
     } catch (e) {
       // A failed or lost reply may already have consumed the quote.
       // A future attempt must start with a new quote and review.
       setQuote(null);
       setExecError(e instanceof Error ? e : new Error('Swap failed'));
+      if (nativeEth) refreshFunding();
       setScreen('input');
     } finally {
       executing.current = false;
@@ -285,9 +389,6 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   // Fetch the tracked status once. Shared by the poll loop and the manual
   // Refresh button. Returns null until the vault tracker has written the record
   // (404 right after submit), so we keep polling and surface "checking".
-  const isTerminal = (s?: SwapTrackingStatus) =>
-    s === 'completed' || s === 'failed' || s === 'refunded' || s === 'output_confirmed';
-
   useEffect(() => {
     statusGeneration.current++;
     setStatusChecking(false);
@@ -297,13 +398,14 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
   const checkStatus = useCallback(
     async (rescan = false) => {
       if (!txid) return;
-      const generation = statusGeneration.current;
+      const generation = ++statusGeneration.current;
       setStatusChecking(true);
       try {
         const rec = await fetchSwapStatus(txid, rescan);
         if (generation !== statusGeneration.current) return;
-        if (rec) {
+        if (rec && rec.txid === txid) {
           setStatus(rec);
+          if (isTerminal(rec.status) && !isTerminal(statusRef.current?.status)) void refreshPortfolio();
           if (rec.statusCheck && !rec.statusCheck.error) {
             setStatusCheckedAt(rec.statusCheck.checkedAt);
             setStatusIssue(null);
@@ -384,6 +486,7 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
     setAmount('');
     setQuote(null);
     setExecError(null);
+    refreshFunding();
     setScreen('input');
   };
 
@@ -420,6 +523,9 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
             padding: 20,
           }}>
           <RequestNotice error={loadError} context="load" />
+          <PrimaryBtn T={T} ghost onClick={() => setScreen('history')}>
+            View swap history
+          </PrimaryBtn>
           <div
             style={{
               display: 'grid',
@@ -446,13 +552,23 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           to={to}
           amount={amount}
           fromBalance={fromBalance}
+          ethFunding={source}
+          fundingError={nativeEth && fundingError}
+          onRefreshFunding={refreshFunding}
+          pending={pending}
           quote={quote}
           quoteLoading={quoteLoading}
           quoteError={quoteError}
           execError={execError}
-          onDismissError={() => setExecError(null)}
-          onRefreshQuote={() => setQuoteReload(t => t + 1)}
-          onAmount={setAmount}
+          onDismissError={() => {
+            edit();
+            setAmount('');
+          }}
+          onRefreshQuote={edit}
+          onAmount={value => {
+            edit();
+            setAmount(value);
+          }}
           onPickFrom={() => setPickerSide('from')}
           onPickTo={() => setPickerSide('to')}
           onFlip={flip}
@@ -487,6 +603,9 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
                 Your KeepKey has no swappable balances yet. Receive funds, then come back to swap.
               </div>
               <div style={{ width: 160 }}>
+                <PrimaryBtn T={T} ghost onClick={() => setScreen('history')}>
+                  View swap history
+                </PrimaryBtn>
                 <PrimaryBtn T={T} onClick={onClose}>
                   Close
                 </PrimaryBtn>
@@ -496,7 +615,22 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
         </div>
       )}
 
-      {screen === 'history' && <SwapHistory T={T} onBack={() => setScreen('input')} />}
+      {screen === 'history' && (
+        <SwapHistory
+          T={T}
+          onBack={() => {
+            if (txid) {
+              setScreen('submitted');
+              return;
+            }
+            if (nativeEth) {
+              refreshFunding();
+              setQuote(null);
+            }
+            setScreen(loadError ? 'load-error' : 'input');
+          }}
+        />
+      )}
 
       {screen === 'review' && from && to && quote && (
         <SwapReview
@@ -510,6 +644,12 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
         />
       )}
 
+      {screen === 'checking' && (
+        <div role="status" style={{ display: 'grid', justifyItems: 'center', gap: 12, padding: 32 }}>
+          <Spinner color="kk.accent" />
+          Checking ETH balance and network fee…
+        </div>
+      )}
       {screen === 'submitting' && (
         <div
           style={{
@@ -552,6 +692,7 @@ export function Swap({ onClose, initialFromCaip }: { onClose: () => void; initia
           live={sseLive}
           onRefresh={() => void checkStatus(true)}
           onNewSwap={newSwap}
+          onHistory={() => setScreen('history')}
           onClose={onClose}
         />
       )}

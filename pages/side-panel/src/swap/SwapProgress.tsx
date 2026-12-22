@@ -25,7 +25,7 @@ const PROG: Record<SwapTrackingStatus, number> = {
 // Human-readable status line per tracking phase.
 const STATUS_LABEL: Record<SwapTrackingStatus, string> = {
   signing: 'Signing on device…',
-  pending: 'Broadcasting deposit…',
+  pending: 'Waiting for deposit confirmation…',
   confirming: 'Confirming deposit…',
   output_detected: 'Output detected on destination…',
   output_confirming: 'Confirming output…',
@@ -109,6 +109,7 @@ export function SwapProgress({
   live,
   onRefresh,
   onNewSwap,
+  onHistory,
   onClose,
 }: {
   T: SwapTheme;
@@ -128,6 +129,7 @@ export function SwapProgress({
   live?: boolean;
   onRefresh?: () => void;
   onNewSwap: () => void;
+  onHistory?: () => void;
   onClose: () => void;
 }) {
   const st = status?.status;
@@ -399,9 +401,15 @@ export function SwapProgress({
       <div style={{ flex: 1, minHeight: 10 }} />
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        <PrimaryBtn T={T} ghost onClick={onNewSwap}>
-          New Swap
-        </PrimaryBtn>
+        {!done && !failed && onHistory ? (
+          <PrimaryBtn T={T} ghost onClick={onHistory}>
+            Swap history
+          </PrimaryBtn>
+        ) : (
+          <PrimaryBtn T={T} ghost onClick={onNewSwap}>
+            New Swap
+          </PrimaryBtn>
+        )}
         <PrimaryBtn T={T} onClick={onClose}>
           Close
         </PrimaryBtn>

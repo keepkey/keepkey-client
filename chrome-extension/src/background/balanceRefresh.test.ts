@@ -83,6 +83,23 @@ afterEach(() => {
 });
 
 describe('portfolio request volume', () => {
+  it('keeps the last good amount and reports a failed refresh until the next successful read', async () => {
+    const entries = [{ caip: 'eip155:1/slip44:60', balance: '1', color: '#aaa' }];
+    const success = { entries, carried: [], error: null, lost: false };
+    fetchPortfolio
+      .mockResolvedValueOnce(success)
+      .mockResolvedValueOnce({ entries: [], carried: [], error: 'gateway unavailable', lost: true })
+      .mockResolvedValue(success);
+    const first = await message('GET_APP_BALANCES');
+    expect(first.balances).toMatchObject([{ balance: '1' }]);
+    for (const type of ['REFRESH_ALL_BALANCES', 'GET_APP_BALANCES']) {
+      const reply = await message(type);
+      expect(reply.balances).toEqual(first.balances);
+      expect(reply.error).toBe('gateway unavailable');
+    }
+    expect((await message('REFRESH_ALL_BALANCES')).error).toBeUndefined();
+  });
+
   it('opening discovery still runs when an earlier automatic read is in flight', async () => {
     const result = { entries: [], carried: [], error: null, lost: false };
     let finish!: (value: typeof result) => void;

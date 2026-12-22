@@ -2,6 +2,7 @@ import { base58 } from '@scure/base';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KeepKeySolanaProvider } from './solana-provider';
 import { KeepKeySolanaWallet } from './solana-wallet-standard';
+import { stubBrowserEvents } from './test-utils/browserEvents';
 
 vi.mock('./consoleCapture', () => ({ installConsoleCapture: vi.fn() }));
 vi.mock('./pageObserver', () => ({ installPageObserver: vi.fn() }));
@@ -127,6 +128,7 @@ describe('Solana wallet changes', () => {
 
   it('relays a worker reset to both live providers without disclosing or requesting the next account', async () => {
     vi.useFakeTimers();
+    stubBrowserEvents();
     const win = Object.assign(new EventTarget(), {
       location: new URL('https://example.invalid/'),
       navigator: { wallets: [] as Array<(api: { register: (wallet: KeepKeySolanaWallet) => void }) => void> },

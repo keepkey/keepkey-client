@@ -19,6 +19,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { ChainToNetworkId, caipToNetworkId, networkIdToIcon } from '../chainConfig';
 import * as wallet from '../wallet';
 import { evmSigningFields, normalizeEvmRequest, verifySignedEvmTransaction } from './evmApproval';
+import { assertOriginalSupported, chooseAllowance, unlimitedApproval, verifyRevisedAllowance } from './evmAllowance';
 import { ethereumAccountPath, signEthereumMessage } from '../evmIdentity';
 import { buildFeeWarning, getFeeFloor, getPriorityFeeFloor, type FeeChoice, type FeeWarning } from './feeFloors';
 import { openSidePanel, setApprovalBadge } from '../popup';
@@ -859,6 +860,14 @@ const handleSigningMethods = async (
     });
   }
 
+  const allowanceReview =
+    isTransaction && !revertWarning
+      ? await unlimitedApproval(evmSigningFields(unsignedTx), clearSignReport, async token => {
+          const chainId = parseChainId(currentProvider?.chainId);
+          const metadata = await resolveTokenMeta([token], String(unsignedTx.chainId), chainId);
+          return metadata[token];
+        })
+      : undefined;
   const event = {
     id: requestInfo.id,
     networkId,
@@ -879,6 +888,7 @@ const handleSigningMethods = async (
     typedDataSummary, // null except eth_signTypedData*; the card renders it
     clearSignReport,
     clearSignReportError,
+    allowanceReview,
     revertWarning, // set when the chain says this tx would revert (gas estimate)
     siwe, // null unless a personal_sign/eth_sign message is a Sign-In with Ethereum
     type: method,
@@ -905,7 +915,7 @@ const handleSigningMethods = async (
   }
 
   // Keep the approved fields and fingerprint in this request's closure across
-  // asynchronous UI and device calls. Storage supplies only the user's fee choice.
+  // asynchronous UI and device calls. Storage supplies the user's choices, never replacement calldata.
   let fields = evmSigningFields(unsignedTx);
   let fingerprint = clearSignReport?.transactionFingerprint;
   const checkCard = async () => {
@@ -915,6 +925,9 @@ const handleSigningMethods = async (
     if (
       !stored?.unsignedTx?.from ||
       stored.clearSignReport?.transactionFingerprint !== fingerprint ||
+      (event.allowanceReview &&
+        Object.entries(event.allowanceReview).some(([key, value]) => stored.allowanceReview?.[key] !== value)) ||
+      (event.allowanceReview?.stage === 'review' && stored.allowanceChoice !== undefined) ||
       JSON.stringify(
         evmSigningFields(normalizeEvmRequest(stored.unsignedTx, fields.from, stored.unsignedTx.chainId)),
       ) !== JSON.stringify(fields)
@@ -925,6 +938,9 @@ const handleSigningMethods = async (
   };
   await approve();
   const stored = await checkCard();
+  const allowance = allowanceReview ? chooseAllowance(fields, allowanceReview, stored.allowanceChoice) : undefined;
+  const changes: { data?: string; maxFeePerGas?: string; maxPriorityFeePerGas?: string } = {};
+  if (allowance && allowance.data !== fields.data) changes.data = allowance.data;
   if (feeWarning) {
     const choice: FeeChoice | undefined = stored.feeChoice;
     if (!choice || !['custom', 'suggested', 'dapp'].includes(choice.source))
@@ -932,40 +948,39 @@ const handleSigningMethods = async (
     if (choice.source === 'custom' && (!choice.customMaxFeePerGas || !choice.customMaxPriorityFeePerGas))
       throw createProviderRpcError(4000, 'Incomplete custom transaction fee');
     if (choice.source !== 'dapp') {
-      const updated = normalizeEvmRequest(
-        {
-          ...fields,
-          maxFeePerGas: choice.source === 'suggested' ? feeWarning.suggestedMaxFeePerGas : choice.customMaxFeePerGas,
-          maxPriorityFeePerGas:
-            choice.source === 'suggested'
-              ? feeWarning.suggestedMaxPriorityFeePerGas
-              : choice.customMaxPriorityFeePerGas,
-        },
-        fields.from,
-        fields.chainId,
-      );
-      const revised = evmSigningFields(updated);
-      if (JSON.stringify(revised) !== JSON.stringify(fields)) {
-        // Changed fees describe a new transaction. Review its report and card
-        // under a fresh decision id before the device can receive the request.
-        const report = await getClearSignReport({ chain: 'evm', ...revised });
-        await requestStorage.removeEventById(event.id);
-        event.id = requestInfo.id = uuidv4();
-        event.unsignedTx = updated;
-        event.request = [updated];
-        event.clearSignReport = report;
-        event.clearSignReportError = undefined;
-        event.feeWarning = null;
-        fields = revised;
-        fingerprint = report.transactionFingerprint;
-        await approve();
-        await checkCard();
-      }
+      changes.maxFeePerGas =
+        choice.source === 'suggested' ? feeWarning.suggestedMaxFeePerGas : choice.customMaxFeePerGas;
+      changes.maxPriorityFeePerGas =
+        choice.source === 'suggested' ? feeWarning.suggestedMaxPriorityFeePerGas : choice.customMaxPriorityFeePerGas;
+    }
+  }
+  if (Object.keys(changes).length) {
+    const updated = normalizeEvmRequest({ ...fields, ...changes }, fields.from, fields.chainId);
+    const revised = evmSigningFields(updated);
+    if (JSON.stringify(revised) !== JSON.stringify(fields)) {
+      // A changed limit or fee needs a fresh report, decision id and explicit review.
+      currentAccountPath(fields.from, getActiveAddress, path);
+      assertDappChainMatchesProvider(fields.chainId, await web3ProviderStorage.getWeb3Provider());
+      const report = await getClearSignReport({ chain: 'evm', ...revised });
+      if (allowance) verifyRevisedAllowance(revised, report, fingerprint, allowance.review);
+      await requestStorage.removeEventById(event.id);
+      event.id = requestInfo.id = uuidv4();
+      event.unsignedTx = updated;
+      event.request = [updated];
+      event.clearSignReport = report;
+      event.clearSignReportError = undefined;
+      event.feeWarning = null;
+      event.allowanceReview = allowance?.review;
+      fields = revised;
+      fingerprint = report.transactionFingerprint;
+      await approve();
+      await checkCard();
     }
   }
   const current = await web3ProviderStorage.getWeb3Provider();
   assertDappChainMatchesProvider(fields.chainId, current);
   currentAccountPath(fields.from, getActiveAddress, path);
+  assertOriginalSupported(fields, allowance?.review);
   const signed = await signTransaction(fields, path, requestInfo.id, fingerprint);
   currentAccountPath(fields.from, getActiveAddress, path);
   if (method === 'eth_signTransaction') {
@@ -1444,7 +1459,13 @@ const signTransaction = async (
     if ((e as ProviderRpcError)?.kind === 'reverted') throw e;
 
     // Extract meaningful error message
-    const errorMessage = (e as any)?.message || JSON.stringify(e);
+    const errorMessage = String((e as any)?.message || JSON.stringify(e));
+    if (/^0x095ea7b30{24}[a-f0-9]{40}f{64}$/.test(fields.data) && /Ethereum amount too large/i.test(errorMessage)) {
+      throw createProviderRpcError(
+        4000,
+        'KeepKey could not display the unlimited allowance. Nothing was signed. Request the approval again and choose a spending limit.',
+      );
+    }
 
     // Transform device-specific errors to user-friendly messages
     if (errorMessage.includes('unrecognized address')) {
